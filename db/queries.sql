@@ -67,6 +67,7 @@ FROM (
 ) AS t
 WHERE p.id = t.id AND p.popularity <> t.units;
 
+-- 探す言葉がないときは、grams と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
 -- 並べ方は、どれも最後に新しい順で揃える。
 -- name: SearchProducts :many
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
@@ -74,8 +75,8 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND p.grams @> sqlc.arg(grams)::text[]
-    AND NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0)
+    AND (cardinality(sqlc.arg(grams)::text[]) = 0 OR p.grams @> sqlc.arg(grams))
+    AND (cardinality(sqlc.arg(terms)::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0))
     AND (NOT sqlc.arg(by_category)::boolean OR p.category_id = ANY(sqlc.arg(category_ids)::text[]))
     AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
     AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
@@ -96,8 +97,8 @@ LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip);
 SELECT p.category_id, count(*) AS products
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND p.grams @> sqlc.arg(grams)::text[]
-    AND NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0)
+    AND (cardinality(sqlc.arg(grams)::text[]) = 0 OR p.grams @> sqlc.arg(grams))
+    AND (cardinality(sqlc.arg(terms)::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0))
     AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
     AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
     AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)

@@ -36,8 +36,8 @@ const countByCategory = `-- name: CountByCategory :many
 SELECT p.category_id, count(*) AS products
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND p.grams @> $1::text[]
-    AND NOT EXISTS (SELECT FROM unnest($2::text[]) AS term WHERE strpos(p.full_text, term) = 0)
+    AND (cardinality($1::text[]) = 0 OR p.grams @> $1)
+    AND (cardinality($2::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest($2::text[]) AS term WHERE strpos(p.full_text, term) = 0))
     AND ($3::text = '' OR p.shop_id = $3)
     AND p.max_price_yen >= $4 AND ($5::bigint = 0 OR p.min_price_yen <= $5)
     AND ($6::bigint = 0 OR r.rating_sum * 10 >= $6 * r.review_count)
@@ -358,8 +358,8 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND p.grams @> $1::text[]
-    AND NOT EXISTS (SELECT FROM unnest($2::text[]) AS term WHERE strpos(p.full_text, term) = 0)
+    AND (cardinality($1::text[]) = 0 OR p.grams @> $1)
+    AND (cardinality($2::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest($2::text[]) AS term WHERE strpos(p.full_text, term) = 0))
     AND (NOT $3::boolean OR p.category_id = ANY($4::text[]))
     AND ($5::text = '' OR p.shop_id = $5)
     AND p.max_price_yen >= $6 AND ($7::bigint = 0 OR p.min_price_yen <= $7)
@@ -405,6 +405,7 @@ type SearchProductsRow struct {
 	RatingSum   int64
 }
 
+// 探す言葉がないときは、grams と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
 // 並べ方は、どれも最後に新しい順で揃える。
 func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) ([]SearchProductsRow, error) {
 	rows, err := q.db.Query(ctx, searchProducts,
