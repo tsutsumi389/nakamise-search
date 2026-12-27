@@ -1,0 +1,120 @@
+-- 商品と名前の変更が同時に来ても、古い名前の文を残さないように、作り直しを1つずつ行う。
+-- name: LockIndex :exec
+SELECT pg_advisory_xact_lock(hashtextextended('search.index', 0));
+
+-- name: SetShopName :execrows
+INSERT INTO shops (shop_id, name, name_revision) VALUES ($1, $2, $3)
+ON CONFLICT (shop_id) DO UPDATE SET name = excluded.name, name_revision = excluded.name_revision WHERE shops.name_revision < excluded.name_revision;
+
+-- name: SetShopActive :exec
+INSERT INTO shops (shop_id, active, revision) VALUES ($1, $2, $3)
+ON CONFLICT (shop_id) DO UPDATE SET active = excluded.active, revision = excluded.revision WHERE shops.revision < excluded.revision;
+
+-- name: GetShopName :one
+SELECT coalesce((SELECT name FROM shops WHERE shop_id = $1), '')::text;
+
+-- name: ListCategories :many
+SELECT * FROM categories ORDER BY id;
+
+-- name: SetCategory :execrows
+INSERT INTO categories (id, name, parent_id) VALUES ($1, $2, $3)
+ON CONFLICT (id) DO UPDATE SET name = excluded.name, parent_id = excluded.parent_id
+WHERE categories.name <> excluded.name OR categories.parent_id <> excluded.parent_id;
+
+-- name: SaveProduct :execrows
+INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = excluded.published, name = excluded.name, description = excluded.description,
+    category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen
+WHERE products.revision < excluded.revision;
+
+-- name: SaveSku :exec
+INSERT INTO skus (id, product_id, active) VALUES ($1, $2, $3)
+ON CONFLICT (id) DO UPDATE SET active = excluded.active;
+
+-- name: LockProduct :one
+SELECT id, shop_id, name, description, category_id FROM products WHERE id = $1 FOR UPDATE;
+
+-- name: ListShopProducts :many
+SELECT id FROM products WHERE shop_id = $1 ORDER BY id;
+
+-- name: ListAllProducts :many
+SELECT id FROM products ORDER BY id;
+
+-- name: SetText :exec
+UPDATE products SET name_text = $2, full_text = $3, grams = $4 WHERE id = $1;
+
+-- name: SetStock :exec
+INSERT INTO stocks (sku_id, available, revision) VALUES ($1, $2, $3)
+ON CONFLICT (sku_id) DO UPDATE SET available = excluded.available, revision = excluded.revision WHERE stocks.revision < excluded.revision;
+
+-- name: SetRating :exec
+INSERT INTO ratings (product_id, revision, review_count, rating_sum) VALUES ($1, $2, $3, $4)
+ON CONFLICT (product_id) DO UPDATE SET revision = excluded.revision, review_count = excluded.review_count, rating_sum = excluded.rating_sum
+WHERE ratings.revision < excluded.revision;
+
+-- name: AddPurchase :exec
+INSERT INTO purchases (order_id, product_id, units, bought_at) VALUES ($1, $2, $3, $4)
+ON CONFLICT (order_id, product_id) DO UPDATE SET units = purchases.units + excluded.units;
+
+-- name: DeleteOldPurchases :exec
+DELETE FROM purchases WHERE bought_at < $1;
+
+-- name: RefreshPopularity :exec
+UPDATE products p SET popularity = t.units
+FROM (
+    SELECT q.id, coalesce((SELECT sum(b.units) FROM purchases b WHERE b.product_id = q.id AND b.bought_at >= sqlc.arg(since)), 0)::bigint AS units FROM products q
+) AS t
+WHERE p.id = t.id AND p.popularity <> t.units;
+
+-- 並べ方は、どれも最後に新しい順で揃える。
+-- name: SearchProducts :many
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
+    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
+WHERE p.published AND p.min_price_yen > 0
+    AND p.grams @> sqlc.arg(grams)::text[]
+    AND NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0)
+    AND (NOT sqlc.arg(by_category)::boolean OR p.category_id = ANY(sqlc.arg(category_ids)::text[]))
+    AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
+    AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
+    AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
+    AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
+ORDER BY
+    CASE WHEN sqlc.arg(sort)::text = 'relevance' THEN (SELECT count(*) FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.name_text, term) > 0) END DESC,
+    CASE WHEN sqlc.arg(sort) = 'price_asc' THEN p.min_price_yen END,
+    CASE WHEN sqlc.arg(sort) = 'price_desc' THEN p.min_price_yen END DESC,
+    CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
+    CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.review_count, 0) END DESC,
+    CASE WHEN sqlc.arg(sort) IN ('relevance', 'popular') THEN p.popularity END DESC,
+    p.id DESC
+LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip);
+
+-- カテゴリで絞る前の件数。ほかの条件は SearchProducts と揃える。
+-- name: CountByCategory :many
+SELECT p.category_id, count(*) AS products
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
+WHERE p.published AND p.min_price_yen > 0
+    AND p.grams @> sqlc.arg(grams)::text[]
+    AND NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0)
+    AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
+    AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
+    AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
+    AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
+GROUP BY p.category_id ORDER BY p.category_id;
+
+-- 一緒に買われた回数の多い順に返し、足りなければ同じカテゴリの人気の順で補う。
+-- name: ListRelatedProducts :many
+WITH together AS (
+    SELECT b.product_id, count(*) AS times
+    FROM purchases a JOIN purchases b ON b.order_id = a.order_id AND b.product_id <> a.product_id
+    WHERE a.product_id = sqlc.arg(product_id) GROUP BY b.product_id
+)
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
+    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id LEFT JOIN together g ON g.product_id = p.id
+WHERE p.published AND p.min_price_yen > 0 AND p.id <> sqlc.arg(product_id)
+    AND (g.times > 0 OR p.category_id = (SELECT c.category_id FROM products c WHERE c.id = sqlc.arg(product_id)))
+ORDER BY coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);

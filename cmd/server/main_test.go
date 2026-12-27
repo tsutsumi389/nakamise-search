@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"slices"
+	"testing"
+	"time"
+	"uuid"
+
+	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
+	catalogv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/catalog/v1"
+	inventoryv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/inventory/v1"
+	orderv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/order/v1"
+	searchv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/search/v1"
+	"github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/search/v1/searchv1connect"
+	sellerv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/seller/v1"
+	supportv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/support/v1"
+	"github.com/tsutsumi389/nakamise-service-kit/app"
+	"github.com/tsutsumi389/nakamise-service-kit/authn"
+	"github.com/tsutsumi389/nakamise-service-kit/event"
+	"github.com/tsutsumi389/nakamise-service-kit/postgres"
+	"github.com/tsutsumi389/nakamise-service-kit/testkit"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/tsutsumi389/nakamise-search/db"
+)
+
+const (
+	tableware = "00000000-0000-7000-8000-000000000001"
+	cups      = "00000000-0000-7000-8000-000000000002" // 食器の下
+	sweets    = "00000000-0000-7000-8000-000000000003"
+)
+
+type env struct {
+	*testing.T
+	app  *app.App
+	c    searchv1connect.SearchServiceClient
+	sent int
+}
+
+func start(t *testing.T) *env {
+	e := &env{T: t}
+	var url string
+	e.app, url = testkit.Serve(t, db.Migrations(), func(a *app.App) error {
+		return setup(a, 50*time.Millisecond, func(context.Context) ([]*catalogv1.Category, error) {
+			return []*catalogv1.Category{{Id: tableware, Name: "食器"}, {Id: cups, Name: "湯のみ", ParentId: tableware}, {Id: sweets, Name: "和菓子"}}, nil
+		})
+	})
+	e.c = searchv1connect.NewSearchServiceClient(http.DefaultClient, url, testkit.As(authn.Principal{Subject: "g", Kind: authn.KindGuest}))
+	return e
+}
+
+func (e *env) publish(shop string, m proto.Message) {
+	e.Helper()
+	e.sent++
+	if err := postgres.InTx(e.Context(), e.app.DB, func(tx pgx.Tx) error {
+		return event.NewOutbox("other").Add(e.Context(), tx, shop, time.Now(), m)
+	}); err != nil {
+		e.Fatal(err)
+	}
+}
+
+// settle は、届けたイベントがすべて処理されるのを待つ。
+func (e *env) settle() {
+	e.Helper()
+	testkit.Eventually(e.T, "イベントの処理", func() bool {
+		var n int
+		return e.app.DB.QueryRow(e.Context(), `SELECT count(*) FROM kit.inbox`).Scan(&n) == nil && n == e.sent
+	})
+}
+
+func newID() string { return uuid.NewV7().String() }
+
+func product(name, category string, revision int64, price int64, change func(*catalogv1.ProductChanged)) *catalogv1.ProductChanged {
+	p := &catalogv1.ProductChanged{
+		ProductId: newID(), Revision: revision, Status: catalogv1.ProductStatus_PRODUCT_STATUS_PUBLISHED,
+		Content: &catalogv1.ProductContent{Name: name, Description: "手作りの品です。", CategoryId: category, ImageUrls: []string{"https://img/1", "https://img/2"}},
+		Skus:    []*catalogv1.Sku{{Id: newID(), PriceYen: price, Active: true}},
+	}
+	change(p)
+	return p
+}
+
+func same(*catalogv1.ProductChanged) {}
+
+func (e *env) search(m *searchv1.SearchProductsRequest) *searchv1.SearchProductsResponse {
+	e.Helper()
+	r, err := e.c.SearchProducts(e.Context(), connect.NewRequest(m))
+	if err != nil {
+		e.Fatal(err)
+	}
+	return r.Msg
+}
+
+func names(list []*searchv1.ProductHit) (res []string) {
+	for _, p := range list {
+		res = append(res, p.GetName())
+	}
+	return res
+}
+
+// want は、見つかった商品の並びを確かめる。
+func (e *env) want(what string, m *searchv1.SearchProductsRequest, want ...string) {
+	e.Helper()
+	if got := e.search(m); !slices.Equal(names(got.GetProducts()), want) || got.GetTotal() != int64(len(want)) {
+		e.Fatalf("%s: got %v（%d 件）, want %v", what, names(got.GetProducts()), got.GetTotal(), want)
+	}
+}
+
+func TestSearch(t *testing.T) {
+	e := start(t)
+	cup := product("藍染めのカップ", cups, 1, 3000, func(p *catalogv1.ProductChanged) {
+		p.Skus = append(p.Skus, &catalogv1.Sku{Id: newID(), PriceYen: 5000, Active: true}, &catalogv1.Sku{Id: newID(), PriceYen: 1})
+	})
+	plate := product("白い皿", tableware, 1, 2000, func(p *catalogv1.ProductChanged) { p.Content.Description = "カップに合います。" })
+	yokan := product("羊羹", sweets, 1, 800, same)
+	draft := product("下書きのカップ", cups, 1, 100, func(p *catalogv1.ProductChanged) { p.Status = catalogv1.ProductStatus_PRODUCT_STATUS_DRAFT })
+	closed := product("退店した店のカップ", cups, 1, 100, same)
+	// 商品や在庫が、店舗の承認より先に届いてもよい
+	e.publish("a", &inventoryv1.StockChanged{SkuId: cup.GetSkus()[0].GetId(), Available: 3, Revision: 2})
+	for _, p := range []*catalogv1.ProductChanged{cup, plate, draft} {
+		e.publish("a", p)
+	}
+	e.publish("a", &inventoryv1.StockChanged{SkuId: cup.GetSkus()[0].GetId(), Available: 0, Revision: 1})
+	e.publish("b", &sellerv1.ShopApproved{Revision: 1, Name: "菓子の本舗"})
+	e.publish("b", yokan)
+	e.publish("c", &sellerv1.ShopClosed{Revision: 2})
+	e.publish("c", &sellerv1.ShopApproved{Revision: 1, Name: "カップの店"})
+	e.publish("c", closed)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "うつわ堂"})
+	e.settle()
+	testkit.Eventually(t, "カテゴリの写し", func() bool { return e.search(&searchv1.SearchProductsRequest{Query: "湯のみ"}).GetTotal() == 1 })
+
+	req := func(change func(*searchv1.SearchProductsRequest)) *searchv1.SearchProductsRequest {
+		m := &searchv1.SearchProductsRequest{}
+		change(m)
+		return m
+	}
+	const all1, all2, all3 = "羊羹", "白い皿", "藍染めのカップ"
+	e.want("新しい順", req(func(*searchv1.SearchProductsRequest) {}), all1, all2, all3)
+	e.want("名前にある商品が先", req(func(m *searchv1.SearchProductsRequest) { m.Query = "かっぷ" }), all3, all2)
+	e.want("表記の違いと複数の言葉", req(func(m *searchv1.SearchProductsRequest) { m.Query = "ｶｯﾌﾟ　藍" }), all3)
+	e.want("店舗名", req(func(m *searchv1.SearchProductsRequest) { m.Query = "うつわ堂" }), all2, all3)
+	e.want("上のカテゴリの名前", req(func(m *searchv1.SearchProductsRequest) { m.Query = "食器" }), all2, all3)
+	e.want("1文字", req(func(m *searchv1.SearchProductsRequest) { m.Query = "皿" }), all2)
+	e.want("ない言葉", req(func(m *searchv1.SearchProductsRequest) { m.Query = "%" }))
+	e.want("下のカテゴリも含む", req(func(m *searchv1.SearchProductsRequest) { m.CategoryId = tableware }), all2, all3)
+	e.want("店舗", req(func(m *searchv1.SearchProductsRequest) { m.ShopId = "b" }), all1)
+	e.want("価格", req(func(m *searchv1.SearchProductsRequest) { m.MinPriceYen, m.MaxPriceYen = 2500, 4000 }), all3)
+	e.want("在庫", req(func(m *searchv1.SearchProductsRequest) { m.InStockOnly = true }), all3)
+	e.want("安い順", req(func(m *searchv1.SearchProductsRequest) { m.Sort = searchv1.SortOrder_SORT_ORDER_PRICE_ASC }), all1, all2, all3)
+	e.want("高い順", req(func(m *searchv1.SearchProductsRequest) { m.Sort = searchv1.SortOrder_SORT_ORDER_PRICE_DESC }), all3, all2, all1)
+
+	r := e.search(req(func(m *searchv1.SearchProductsRequest) { m.CategoryId = cups }))
+	if p := r.GetProducts()[0]; r.GetTotal() != 1 || len(r.GetCategories()) != 3 || p.GetMinPriceYen() != 3000 || p.GetMaxPriceYen() != 5000 || p.GetShopName() != "うつわ堂" || p.GetImageUrl() != "https://img/1" || !p.GetInStock() {
+		t.Fatalf("got %v", r)
+	}
+	var got []string
+	for token := ""; ; {
+		r := e.search(req(func(m *searchv1.SearchProductsRequest) { m.PageSize, m.PageToken = 2, token }))
+		got = append(got, names(r.GetProducts())...)
+		if token = r.GetNextPageToken(); token == "" {
+			break
+		}
+	}
+	if !slices.Equal(got, []string{all1, all2, all3}) {
+		t.Fatalf("got %v", got)
+	}
+
+	// 名前の変更と、商品の変更を反映する。古い内容では戻さない。
+	e.publish("a", &sellerv1.ShopRenamed{Revision: 3, Name: "陶芸工房"})
+	newer := proto.CloneOf(plate)
+	newer.Revision, newer.Content.Name = 3, "青い皿"
+	older := proto.CloneOf(plate)
+	older.Revision, older.Status = 2, catalogv1.ProductStatus_PRODUCT_STATUS_STOPPED
+	e.publish("a", newer)
+	e.publish("a", older)
+	e.settle()
+	e.want("新しい店舗名", req(func(m *searchv1.SearchProductsRequest) { m.Query = "陶芸 皿" }), "青い皿")
+	e.want("古い店舗名", req(func(m *searchv1.SearchProductsRequest) { m.Query = "うつわ堂" }))
+	e.publish("a", &sellerv1.ShopSuspended{Revision: 4})
+	e.settle()
+	e.want("休止中の店舗", req(func(*searchv1.SearchProductsRequest) {}), all1)
+}
+
+func TestPopularRatedAndRelated(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "店"})
+	list := []*catalogv1.ProductChanged{product("い", cups, 1, 100, same), product("ろ", cups, 1, 100, same), product("は", sweets, 1, 100, same), product("に", sweets, 1, 100, same)}
+	for _, p := range list {
+		e.publish("a", p)
+	}
+	line := func(i int, n int64) *orderv1.OrderLine {
+		return &orderv1.OrderLine{ProductId: list[i].GetProductId(), Quantity: n}
+	}
+	e.publish("", &orderv1.OrderConfirmed{OrderId: newID(), SellerOrders: []*orderv1.SellerOrder{{Lines: []*orderv1.OrderLine{line(0, 1), line(0, 1)}}, {Lines: []*orderv1.OrderLine{line(2, 1)}}}})
+	e.publish("", &orderv1.OrderConfirmed{OrderId: newID(), SellerOrders: []*orderv1.SellerOrder{{Lines: []*orderv1.OrderLine{line(1, 5)}}}})
+	e.publish("a", &supportv1.ProductRatingChanged{ProductId: list[3].GetProductId(), Revision: 2, ReviewCount: 3, RatingSum: 14})
+	e.publish("a", &supportv1.ProductRatingChanged{ProductId: list[3].GetProductId(), Revision: 1, ReviewCount: 1, RatingSum: 1})
+	e.publish("a", &supportv1.ProductRatingChanged{ProductId: list[0].GetProductId(), Revision: 1, ReviewCount: 2, RatingSum: 8})
+	e.settle()
+	testkit.Eventually(t, "人気の順", func() bool {
+		return slices.Equal(names(e.search(&searchv1.SearchProductsRequest{Sort: searchv1.SortOrder_SORT_ORDER_POPULAR}).GetProducts()), []string{"ろ", "い", "は", "に"})
+	})
+	e.want("評価の順", &searchv1.SearchProductsRequest{Sort: searchv1.SortOrder_SORT_ORDER_RATING}, "に", "い", "は", "ろ")
+	e.want("評価の下限", &searchv1.SearchProductsRequest{MinRatingX10: 45}, "に")
+	if p := e.search(&searchv1.SearchProductsRequest{Query: "に"}).GetProducts()[0]; p.GetRatingX10() != 47 || p.GetReviewCount() != 3 {
+		t.Fatalf("got %v", p)
+	}
+	r, err := e.c.ListRelatedProducts(t.Context(), connect.NewRequest(&searchv1.ListRelatedProductsRequest{ProductId: list[0].GetProductId()}))
+	if err != nil || !slices.Equal(names(r.Msg.GetProducts()), []string{"は", "ろ"}) {
+		t.Fatalf("got %v %v", r, err)
+	}
+	for _, m := range []*searchv1.SearchProductsRequest{{PageToken: "x"}, {PageToken: "999999"}, {MinPriceYen: -1}, {MinRatingX10: 51}} {
+		if _, err := e.c.SearchProducts(t.Context(), connect.NewRequest(m)); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("%v: got %v", m, err)
+		}
+	}
+}

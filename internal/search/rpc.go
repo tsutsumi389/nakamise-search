@@ -1,0 +1,141 @@
+package search
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strconv"
+	"unicode/utf8"
+	"uuid"
+
+	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgxpool"
+	searchv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/search/v1"
+
+	"github.com/tsutsumi389/nakamise-search/internal/store"
+)
+
+const (
+	defaultPageSize = 24
+	maxPageSize     = 100
+	// 深いページほど遅くなるので、見られる件数を限る。
+	maxSkip      = 5000
+	maxQuery     = 200
+	defaultLimit = 8
+	maxLimit     = 20
+)
+
+var sorts = map[searchv1.SortOrder]string{
+	searchv1.SortOrder_SORT_ORDER_NEWEST:     "newest",
+	searchv1.SortOrder_SORT_ORDER_PRICE_ASC:  "price_asc",
+	searchv1.SortOrder_SORT_ORDER_PRICE_DESC: "price_desc",
+	searchv1.SortOrder_SORT_ORDER_POPULAR:    "popular",
+	searchv1.SortOrder_SORT_ORDER_RATING:     "rating",
+}
+
+// Handler は SearchService の実装。
+type Handler struct{ DB *pgxpool.Pool }
+
+func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searchv1.SearchProductsRequest]) (*connect.Response[searchv1.SearchProductsResponse], error) {
+	m := req.Msg
+	skip := 0
+	if t := m.GetPageToken(); t != "" {
+		n, err := strconv.Atoi(t)
+		if err != nil || n < 0 || n > maxSkip {
+			return nil, invalid("page_token が正しくありません")
+		}
+		skip = n
+	}
+	if utf8.RuneCountInString(m.GetQuery()) > maxQuery {
+		return nil, invalid("探す言葉は200文字までです")
+	}
+	if m.GetMinPriceYen() < 0 || m.GetMaxPriceYen() < 0 || m.GetMinRatingX10() < 0 || m.GetMinRatingX10() > 50 {
+		return nil, invalid("絞り込みの値が正しくありません")
+	}
+	size := int(m.GetPageSize())
+	if size <= 0 {
+		size = defaultPageSize
+	}
+	size = min(size, maxPageSize)
+
+	q := store.New(h.DB)
+	terms := termsOf(m.GetQuery())
+	sort, ok := sorts[m.GetSort()]
+	if !ok {
+		sort = "newest"
+		if len(terms) > 0 {
+			sort = "relevance"
+		}
+	}
+	var under []string
+	if m.GetCategoryId() != "" {
+		rows, err := q.ListCategories(ctx)
+		if err != nil {
+			return nil, err
+		}
+		under = newTree(rows).under(m.GetCategoryId())
+	}
+	rows, err := q.SearchProducts(ctx, store.SearchProductsParams{
+		Grams: gramsOf(terms...), Terms: terms, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+		MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip),
+	})
+	if err != nil {
+		return nil, err
+	}
+	counts, err := q.CountByCategory(ctx, store.CountByCategoryParams{
+		Grams: gramsOf(terms...), Terms: terms, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+		MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	res := &searchv1.SearchProductsResponse{}
+	if len(rows) > size {
+		rows = rows[:size]
+		if skip+size <= maxSkip {
+			res.NextPageToken = strconv.Itoa(skip + size)
+		}
+	}
+	for _, r := range rows {
+		res.Products = append(res.Products, toProto(store.ListRelatedProductsRow(r)))
+	}
+	for _, c := range counts {
+		res.Categories = append(res.Categories, &searchv1.CategoryCount{CategoryId: c.CategoryID, Count: c.Products})
+		if under == nil || slices.Contains(under, c.CategoryID) {
+			res.Total += c.Products
+		}
+	}
+	return connect.NewResponse(res), nil
+}
+
+func (h *Handler) ListRelatedProducts(ctx context.Context, req *connect.Request[searchv1.ListRelatedProductsRequest]) (*connect.Response[searchv1.ListRelatedProductsResponse], error) {
+	if _, err := uuid.Parse(req.Msg.GetProductId()); err != nil {
+		return nil, invalid("product_id が正しくありません")
+	}
+	limit := int(req.Msg.GetLimit())
+	if limit <= 0 {
+		limit = defaultLimit
+	}
+	rows, err := store.New(h.DB).ListRelatedProducts(ctx, store.ListRelatedProductsParams{ProductID: req.Msg.GetProductId(), MaxRows: int32(min(limit, maxLimit))})
+	if err != nil {
+		return nil, err
+	}
+	res := &searchv1.ListRelatedProductsResponse{}
+	for _, r := range rows {
+		res.Products = append(res.Products, toProto(r))
+	}
+	return connect.NewResponse(res), nil
+}
+
+func toProto(r store.ListRelatedProductsRow) *searchv1.ProductHit {
+	p := &searchv1.ProductHit{
+		ProductId: r.ID, ShopId: r.ShopID, ShopName: r.ShopName, Name: r.Name, CategoryId: r.CategoryID, ImageUrl: r.ImageUrl,
+		MinPriceYen: r.MinPriceYen, MaxPriceYen: r.MaxPriceYen, InStock: r.InStock, ReviewCount: r.ReviewCount,
+	}
+	if r.ReviewCount > 0 {
+		p.RatingX10 = int32((r.RatingSum*20 + r.ReviewCount) / (2 * r.ReviewCount)) // 四捨五入
+	}
+	return p
+}
+
+func invalid(msg string) error { return connect.NewError(connect.CodeInvalidArgument, errors.New(msg)) }
