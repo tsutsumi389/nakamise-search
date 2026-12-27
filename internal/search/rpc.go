@@ -9,6 +9,7 @@ import (
 	"uuid"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	searchv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/search/v1"
 
@@ -32,6 +33,10 @@ var sorts = map[searchv1.SortOrder]string{
 	searchv1.SortOrder_SORT_ORDER_POPULAR:    "popular",
 	searchv1.SortOrder_SORT_ORDER_RATING:     "rating",
 }
+
+// searchTx は、商品を探す問い合わせを、毎回その条件に合わせて計画させる。
+// 使い回しの計画では、条件のない一覧でも1件しか当たらないと見積もられ、商品が増えると何倍も遅くなる。
+var searchTx = pgx.TxOptions{BeginQuery: "BEGIN READ ONLY; SET LOCAL plan_cache_mode = force_custom_plan"}
 
 // Handler は SearchService の実装。
 type Handler struct{ DB *pgxpool.Pool }
@@ -58,7 +63,6 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	}
 	size = min(size, maxPageSize)
 
-	q := store.New(h.DB)
 	terms := termsOf(m.GetQuery())
 	sort, ok := sorts[m.GetSort()]
 	if !ok {
@@ -69,22 +73,28 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	}
 	var under []string
 	if m.GetCategoryId() != "" {
-		rows, err := q.ListCategories(ctx)
+		rows, err := store.New(h.DB).ListCategories(ctx)
 		if err != nil {
 			return nil, err
 		}
 		under = newTree(rows).under(m.GetCategoryId())
 	}
-	rows, err := q.SearchProducts(ctx, store.SearchProductsParams{
-		Grams: gramsOf(terms...), Terms: terms, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
-		MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip),
-	})
-	if err != nil {
-		return nil, err
-	}
-	counts, err := q.CountByCategory(ctx, store.CountByCategoryParams{
-		Grams: gramsOf(terms...), Terms: terms, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
-		MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(),
+	var rows []store.SearchProductsRow
+	var counts []store.CountByCategoryRow
+	err := pgx.BeginTxFunc(ctx, h.DB, searchTx, func(tx pgx.Tx) (err error) {
+		q := store.New(tx)
+		rows, err = q.SearchProducts(ctx, store.SearchProductsParams{
+			Grams: gramsOf(terms...), Terms: terms, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip),
+		})
+		if err != nil {
+			return err
+		}
+		counts, err = q.CountByCategory(ctx, store.CountByCategoryParams{
+			Grams: gramsOf(terms...), Terms: terms, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(),
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err
