@@ -29,8 +29,20 @@ ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = exclude
 WHERE products.revision < excluded.revision;
 
 -- name: SaveSku :exec
-INSERT INTO skus (id, product_id, active) VALUES ($1, $2, $3)
-ON CONFLICT (id) DO UPDATE SET active = excluded.active;
+INSERT INTO skus (id, product_id, active, name) VALUES ($1, $2, $3, sqlc.arg(name)::text)
+ON CONFLICT (id) DO UPDATE SET active = excluded.active, name = excluded.name;
+
+-- 名前を受け取る前からあるSKUだけを埋める。後から届いた新しい名前は、上書きしない。
+-- name: FillSkuName :exec
+UPDATE skus SET name = sqlc.arg(name)::text WHERE id = $1 AND name IS NULL;
+
+-- name: ListSkuNames :many
+SELECT name::text FROM skus WHERE product_id = $1 AND active AND name <> '' ORDER BY id;
+
+-- catalog が返すのは、公開中で、店舗が営業中の商品だけ。
+-- name: ListProductsWithoutSkuNames :many
+SELECT p.id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL) ORDER BY p.id;
 
 -- name: LockProduct :one
 SELECT id, shop_id, name, description, category_id FROM products WHERE id = $1 FOR UPDATE;
@@ -41,8 +53,12 @@ SELECT id FROM products WHERE shop_id = $1 ORDER BY id;
 -- name: ListAllProducts :many
 SELECT id FROM products ORDER BY id;
 
+-- name: ListOldTextProducts :many
+SELECT id FROM products WHERE text_version < sqlc.arg(version) ORDER BY id LIMIT sqlc.arg(max_rows);
+
 -- name: SetText :exec
-UPDATE products SET name_text = $2, full_text = $3, grams = $4 WHERE id = $1;
+UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector(sqlc.arg(tokens)::text[]),
+    name_tokens = array_to_tsvector(sqlc.arg(name_tokens)::text[]), text_version = $4 WHERE id = $1;
 
 -- name: SetStock :exec
 INSERT INTO stocks (sku_id, available, revision) VALUES ($1, $2, $3)
@@ -67,7 +83,11 @@ FROM (
 ) AS t
 WHERE p.id = t.id AND p.popularity <> t.units;
 
--- 探す言葉がないときは、grams と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
+-- query で索引を引く。2文字までの言葉は、それだけで正しく探せる。
+-- 3文字以上の言葉（has_long_term）は、離れた場所にある文字の組にも当たるので、terms の文字そのものか、同じ順番の names（名前の読みと言い換え）か
+-- others（説明も含めた言い換え）があることを、読むのが軽い順に確かめる。
+-- 式は、1件ごとに読み直さないように、配列ごと tsquery にする。
+-- 探す言葉がないときは、tokens と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
 -- 並べ方は、どれも最後に新しい順で揃える。
 -- name: SearchProducts :many
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
@@ -75,15 +95,22 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND (cardinality(sqlc.arg(grams)::text[]) = 0 OR p.grams @> sqlc.arg(grams))
-    AND (cardinality(sqlc.arg(terms)::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0))
+    AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
+    AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
+        SELECT FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i
+        WHERE length((sqlc.arg(terms)::text[])[i]) > 2 AND strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) = 0
+            AND NOT p.name_tokens @@ (sqlc.arg(names)::text[]::tsquery[])[i] AND strpos(p.full_text, (sqlc.arg(terms)::text[])[i]) = 0
+            AND NOT ((sqlc.arg(others)::text[])[i] <> '' AND p.tokens @@ (sqlc.arg(others)::text[]::tsquery[])[i])))
     AND (NOT sqlc.arg(by_category)::boolean OR p.category_id = ANY(sqlc.arg(category_ids)::text[]))
     AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
     AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
     AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
     AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
 ORDER BY
-    CASE WHEN sqlc.arg(sort)::text = 'relevance' THEN (SELECT count(*) FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.name_text, term) > 0) END DESC,
+    -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
+    CASE WHEN sqlc.arg(sort)::text = 'relevance' THEN (
+        SELECT sum(CASE WHEN strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) > 0 THEN 2 WHEN p.name_tokens @@ (sqlc.arg(product_names)::text[]::tsquery[])[i] THEN 1 ELSE 0 END)
+        FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i) END DESC,
     CASE WHEN sqlc.arg(sort) = 'price_asc' THEN p.min_price_yen END,
     CASE WHEN sqlc.arg(sort) = 'price_desc' THEN p.min_price_yen END DESC,
     CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
@@ -97,8 +124,12 @@ LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip);
 SELECT p.category_id, count(*) AS products
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND (cardinality(sqlc.arg(grams)::text[]) = 0 OR p.grams @> sqlc.arg(grams))
-    AND (cardinality(sqlc.arg(terms)::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest(sqlc.arg(terms)::text[]) AS term WHERE strpos(p.full_text, term) = 0))
+    AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
+    AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
+        SELECT FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i
+        WHERE length((sqlc.arg(terms)::text[])[i]) > 2 AND strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) = 0
+            AND NOT p.name_tokens @@ (sqlc.arg(names)::text[]::tsquery[])[i] AND strpos(p.full_text, (sqlc.arg(terms)::text[])[i]) = 0
+            AND NOT ((sqlc.arg(others)::text[])[i] <> '' AND p.tokens @@ (sqlc.arg(others)::text[]::tsquery[])[i])))
     AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
     AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
     AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)

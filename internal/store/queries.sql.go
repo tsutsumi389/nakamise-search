@@ -36,18 +36,25 @@ const countByCategory = `-- name: CountByCategory :many
 SELECT p.category_id, count(*) AS products
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND (cardinality($1::text[]) = 0 OR p.grams @> $1)
-    AND (cardinality($2::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest($2::text[]) AS term WHERE strpos(p.full_text, term) = 0))
-    AND ($3::text = '' OR p.shop_id = $3)
-    AND p.max_price_yen >= $4 AND ($5::bigint = 0 OR p.min_price_yen <= $5)
-    AND ($6::bigint = 0 OR r.rating_sum * 10 >= $6 * r.review_count)
-    AND (NOT $7::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
+    AND ($1::text = '' OR p.tokens @@ $1::text::tsquery)
+    AND (NOT $2::boolean OR NOT EXISTS (
+        SELECT FROM generate_subscripts($3::text[], 1) AS i
+        WHERE length(($3::text[])[i]) > 2 AND strpos(p.name_text, ($3::text[])[i]) = 0
+            AND NOT p.name_tokens @@ ($4::text[]::tsquery[])[i] AND strpos(p.full_text, ($3::text[])[i]) = 0
+            AND NOT (($5::text[])[i] <> '' AND p.tokens @@ ($5::text[]::tsquery[])[i])))
+    AND ($6::text = '' OR p.shop_id = $6)
+    AND p.max_price_yen >= $7 AND ($8::bigint = 0 OR p.min_price_yen <= $8)
+    AND ($9::bigint = 0 OR r.rating_sum * 10 >= $9 * r.review_count)
+    AND (NOT $10::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
 GROUP BY p.category_id ORDER BY p.category_id
 `
 
 type CountByCategoryParams struct {
-	Grams       []string
+	Query       string
+	HasLongTerm bool
 	Terms       []string
+	Names       []string
+	Others      []string
 	ShopID      string
 	MinPrice    int64
 	MaxPrice    int64
@@ -63,8 +70,11 @@ type CountByCategoryRow struct {
 // カテゴリで絞る前の件数。ほかの条件は SearchProducts と揃える。
 func (q *Queries) CountByCategory(ctx context.Context, arg CountByCategoryParams) ([]CountByCategoryRow, error) {
 	rows, err := q.db.Query(ctx, countByCategory,
-		arg.Grams,
+		arg.Query,
+		arg.HasLongTerm,
 		arg.Terms,
+		arg.Names,
+		arg.Others,
 		arg.ShopID,
 		arg.MinPrice,
 		arg.MaxPrice,
@@ -95,6 +105,21 @@ DELETE FROM purchases WHERE bought_at < $1
 
 func (q *Queries) DeleteOldPurchases(ctx context.Context, boughtAt time.Time) error {
 	_, err := q.db.Exec(ctx, deleteOldPurchases, boughtAt)
+	return err
+}
+
+const fillSkuName = `-- name: FillSkuName :exec
+UPDATE skus SET name = $2::text WHERE id = $1 AND name IS NULL
+`
+
+type FillSkuNameParams struct {
+	ID   string
+	Name string
+}
+
+// 名前を受け取る前からあるSKUだけを埋める。後から届いた新しい名前は、上書きしない。
+func (q *Queries) FillSkuName(ctx context.Context, arg FillSkuNameParams) error {
+	_, err := q.db.Exec(ctx, fillSkuName, arg.ID, arg.Name)
 	return err
 }
 
@@ -150,6 +175,61 @@ func (q *Queries) ListCategories(ctx context.Context) ([]Category, error) {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOldTextProducts = `-- name: ListOldTextProducts :many
+SELECT id FROM products WHERE text_version < $1 ORDER BY id LIMIT $2
+`
+
+type ListOldTextProductsParams struct {
+	Version int64
+	MaxRows int32
+}
+
+func (q *Queries) ListOldTextProducts(ctx context.Context, arg ListOldTextProductsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listOldTextProducts, arg.Version, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProductsWithoutSkuNames = `-- name: ListProductsWithoutSkuNames :many
+SELECT p.id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL) ORDER BY p.id
+`
+
+// catalog が返すのは、公開中で、店舗が営業中の商品だけ。
+func (q *Queries) ListProductsWithoutSkuNames(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listProductsWithoutSkuNames)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -248,6 +328,30 @@ func (q *Queries) ListShopProducts(ctx context.Context, shopID string) ([]string
 	return items, nil
 }
 
+const listSkuNames = `-- name: ListSkuNames :many
+SELECT name::text FROM skus WHERE product_id = $1 AND active AND name <> '' ORDER BY id
+`
+
+func (q *Queries) ListSkuNames(ctx context.Context, productID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, listSkuNames, productID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		items = append(items, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockIndex = `-- name: LockIndex :exec
 SELECT pg_advisory_xact_lock(hashtextextended('search.index', 0))
 `
@@ -337,18 +441,24 @@ func (q *Queries) SaveProduct(ctx context.Context, arg SaveProductParams) (int64
 }
 
 const saveSku = `-- name: SaveSku :exec
-INSERT INTO skus (id, product_id, active) VALUES ($1, $2, $3)
-ON CONFLICT (id) DO UPDATE SET active = excluded.active
+INSERT INTO skus (id, product_id, active, name) VALUES ($1, $2, $3, $4::text)
+ON CONFLICT (id) DO UPDATE SET active = excluded.active, name = excluded.name
 `
 
 type SaveSkuParams struct {
 	ID        string
 	ProductID string
 	Active    bool
+	Name      string
 }
 
 func (q *Queries) SaveSku(ctx context.Context, arg SaveSkuParams) error {
-	_, err := q.db.Exec(ctx, saveSku, arg.ID, arg.ProductID, arg.Active)
+	_, err := q.db.Exec(ctx, saveSku,
+		arg.ID,
+		arg.ProductID,
+		arg.Active,
+		arg.Name,
+	)
 	return err
 }
 
@@ -358,37 +468,48 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
 WHERE p.published AND p.min_price_yen > 0
-    AND (cardinality($1::text[]) = 0 OR p.grams @> $1)
-    AND (cardinality($2::text[]) = 0 OR NOT EXISTS (SELECT FROM unnest($2::text[]) AS term WHERE strpos(p.full_text, term) = 0))
-    AND (NOT $3::boolean OR p.category_id = ANY($4::text[]))
-    AND ($5::text = '' OR p.shop_id = $5)
-    AND p.max_price_yen >= $6 AND ($7::bigint = 0 OR p.min_price_yen <= $7)
-    AND ($8::bigint = 0 OR r.rating_sum * 10 >= $8 * r.review_count)
-    AND (NOT $9::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
+    AND ($1::text = '' OR p.tokens @@ $1::text::tsquery)
+    AND (NOT $2::boolean OR NOT EXISTS (
+        SELECT FROM generate_subscripts($3::text[], 1) AS i
+        WHERE length(($3::text[])[i]) > 2 AND strpos(p.name_text, ($3::text[])[i]) = 0
+            AND NOT p.name_tokens @@ ($4::text[]::tsquery[])[i] AND strpos(p.full_text, ($3::text[])[i]) = 0
+            AND NOT (($5::text[])[i] <> '' AND p.tokens @@ ($5::text[]::tsquery[])[i])))
+    AND (NOT $6::boolean OR p.category_id = ANY($7::text[]))
+    AND ($8::text = '' OR p.shop_id = $8)
+    AND p.max_price_yen >= $9 AND ($10::bigint = 0 OR p.min_price_yen <= $10)
+    AND ($11::bigint = 0 OR r.rating_sum * 10 >= $11 * r.review_count)
+    AND (NOT $12::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
 ORDER BY
-    CASE WHEN $10::text = 'relevance' THEN (SELECT count(*) FROM unnest($2::text[]) AS term WHERE strpos(p.name_text, term) > 0) END DESC,
-    CASE WHEN $10 = 'price_asc' THEN p.min_price_yen END,
-    CASE WHEN $10 = 'price_desc' THEN p.min_price_yen END DESC,
-    CASE WHEN $10 = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
-    CASE WHEN $10 = 'rating' THEN coalesce(r.review_count, 0) END DESC,
-    CASE WHEN $10 IN ('relevance', 'popular') THEN p.popularity END DESC,
+    -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
+    CASE WHEN $13::text = 'relevance' THEN (
+        SELECT sum(CASE WHEN strpos(p.name_text, ($3::text[])[i]) > 0 THEN 2 WHEN p.name_tokens @@ ($14::text[]::tsquery[])[i] THEN 1 ELSE 0 END)
+        FROM generate_subscripts($3::text[], 1) AS i) END DESC,
+    CASE WHEN $13 = 'price_asc' THEN p.min_price_yen END,
+    CASE WHEN $13 = 'price_desc' THEN p.min_price_yen END DESC,
+    CASE WHEN $13 = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
+    CASE WHEN $13 = 'rating' THEN coalesce(r.review_count, 0) END DESC,
+    CASE WHEN $13 IN ('relevance', 'popular') THEN p.popularity END DESC,
     p.id DESC
-LIMIT $11 OFFSET $12
+LIMIT $15 OFFSET $16
 `
 
 type SearchProductsParams struct {
-	Grams       []string
-	Terms       []string
-	ByCategory  bool
-	CategoryIds []string
-	ShopID      string
-	MinPrice    int64
-	MaxPrice    int64
-	MinRating   int64
-	InStockOnly bool
-	Sort        string
-	MaxRows     int32
-	Skip        int32
+	Query        string
+	HasLongTerm  bool
+	Terms        []string
+	Names        []string
+	Others       []string
+	ByCategory   bool
+	CategoryIds  []string
+	ShopID       string
+	MinPrice     int64
+	MaxPrice     int64
+	MinRating    int64
+	InStockOnly  bool
+	Sort         string
+	ProductNames []string
+	MaxRows      int32
+	Skip         int32
 }
 
 type SearchProductsRow struct {
@@ -405,12 +526,19 @@ type SearchProductsRow struct {
 	RatingSum   int64
 }
 
-// 探す言葉がないときは、grams と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
+// query で索引を引く。2文字までの言葉は、それだけで正しく探せる。
+// 3文字以上の言葉（has_long_term）は、離れた場所にある文字の組にも当たるので、terms の文字そのものか、同じ順番の names（名前の読みと言い換え）か
+// others（説明も含めた言い換え）があることを、読むのが軽い順に確かめる。
+// 式は、1件ごとに読み直さないように、配列ごと tsquery にする。
+// 探す言葉がないときは、tokens と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
 // 並べ方は、どれも最後に新しい順で揃える。
 func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) ([]SearchProductsRow, error) {
 	rows, err := q.db.Query(ctx, searchProducts,
-		arg.Grams,
+		arg.Query,
+		arg.HasLongTerm,
 		arg.Terms,
+		arg.Names,
+		arg.Others,
 		arg.ByCategory,
 		arg.CategoryIds,
 		arg.ShopID,
@@ -419,6 +547,7 @@ func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) 
 		arg.MinRating,
 		arg.InStockOnly,
 		arg.Sort,
+		arg.ProductNames,
 		arg.MaxRows,
 		arg.Skip,
 	)
@@ -547,14 +676,17 @@ func (q *Queries) SetStock(ctx context.Context, arg SetStockParams) error {
 }
 
 const setText = `-- name: SetText :exec
-UPDATE products SET name_text = $2, full_text = $3, grams = $4 WHERE id = $1
+UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector($5::text[]),
+    name_tokens = array_to_tsvector($6::text[]), text_version = $4 WHERE id = $1
 `
 
 type SetTextParams struct {
-	ID       string
-	NameText string
-	FullText string
-	Grams    []string
+	ID          string
+	NameText    string
+	FullText    string
+	TextVersion int64
+	Tokens      []string
+	NameTokens  []string
 }
 
 func (q *Queries) SetText(ctx context.Context, arg SetTextParams) error {
@@ -562,7 +694,9 @@ func (q *Queries) SetText(ctx context.Context, arg SetTextParams) error {
 		arg.ID,
 		arg.NameText,
 		arg.FullText,
-		arg.Grams,
+		arg.TextVersion,
+		arg.Tokens,
+		arg.NameTokens,
 	)
 	return err
 }

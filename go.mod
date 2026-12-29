@@ -4,6 +4,8 @@ go 1.27.0
 
 require (
 	connectrpc.com/connect v1.21.1
+	github.com/ikawaha/kagome-dict/ipa v1.2.7
+	github.com/ikawaha/kagome/v2 v2.11.1
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/tsutsumi389/nakamise-contracts v0.0.0-20261227084615-b49f6b523c43
 	github.com/tsutsumi389/nakamise-service-kit v0.0.0-20261227122112-33c15065ab0d
@@ -25,6 +27,7 @@ require (
 	github.com/google/go-tpm v0.9.8 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 // indirect
+	github.com/ikawaha/kagome-dict v1.1.8 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
 	github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 // indirect
 	github.com/jackc/puddle/v2 v2.2.4 // indirect

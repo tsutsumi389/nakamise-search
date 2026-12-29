@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 	"uuid"
@@ -35,18 +37,32 @@ const (
 
 type env struct {
 	*testing.T
-	app  *app.App
-	c    searchv1connect.SearchServiceClient
-	sent int
+	app     *app.App
+	c       searchv1connect.SearchServiceClient
+	sent    int
+	catalog *catalog
+}
+
+// catalog は、商品のサービスの代わり。
+type catalog struct{ products sync.Map }
+
+func (*catalog) ListCategories(context.Context, *connect.Request[catalogv1.ListCategoriesRequest]) (*connect.Response[catalogv1.ListCategoriesResponse], error) {
+	return connect.NewResponse(&catalogv1.ListCategoriesResponse{Categories: []*catalogv1.Category{{Id: tableware, Name: "食器"}, {Id: cups, Name: "湯のみ", ParentId: tableware}, {Id: sweets, Name: "和菓子"}}}), nil
+}
+
+func (c *catalog) GetPublicProduct(_ context.Context, req *connect.Request[catalogv1.GetPublicProductRequest]) (*connect.Response[catalogv1.GetPublicProductResponse], error) {
+	p, ok := c.products.Load(req.Msg.GetProductId())
+	if !ok {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("ありません"))
+	}
+	return connect.NewResponse(&catalogv1.GetPublicProductResponse{Product: p.(*catalogv1.PublicProduct)}), nil
 }
 
 func start(t *testing.T) *env {
-	e := &env{T: t}
+	e := &env{T: t, catalog: &catalog{}}
 	var url string
 	e.app, url = testkit.Serve(t, db.Migrations(), func(a *app.App) error {
-		return setup(a, 50*time.Millisecond, func(context.Context) ([]*catalogv1.Category, error) {
-			return []*catalogv1.Category{{Id: tableware, Name: "食器"}, {Id: cups, Name: "湯のみ", ParentId: tableware}, {Id: sweets, Name: "和菓子"}}, nil
-		})
+		return setup(a, 50*time.Millisecond, e.catalog)
 	})
 	e.c = searchv1connect.NewSearchServiceClient(http.DefaultClient, url, testkit.As(authn.Principal{Subject: "g", Kind: authn.KindGuest}))
 	return e
@@ -183,6 +199,63 @@ func TestSearch(t *testing.T) {
 	e.publish("a", &sellerv1.ShopSuspended{Revision: 4})
 	e.settle()
 	e.want("休止中の店舗", req(func(*searchv1.SearchProductsRequest) {}), all1)
+}
+
+func TestSearchByReadingAndSynonym(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "見本堂"})
+	add := func(name, category string, skus ...string) *catalogv1.ProductChanged {
+		p := product(name, category, 1, 1000, func(p *catalogv1.ProductChanged) {
+			p.Skus = nil
+			for _, s := range skus {
+				p.Skus = append(p.Skus, &catalogv1.Sku{Id: newID(), Name: s, PriceYen: 1000, Active: s != "廃番の色"})
+			}
+		})
+		e.publish("a", p)
+		return p
+	}
+	const bowl, yunomi, plate, tenugui, dorayaki, bridge, chopsticks = "波もようの茶碗", "細長い湯呑", "藍絵の丸皿", "輪つなぎの手ぬぐい", "つぶあんのどら焼き", "橋の絵はがき", "塗りのはし"
+	add(bowl, tableware, "白", "藍")
+	add(yunomi, tableware, "小")
+	add(plate, tableware, "1枚")
+	cloth := add(tenugui, "", "赤", "廃番の色")
+	add(dorayaki, sweets, "5個入り")
+	add(bridge, "", "1枚")
+	add(chopsticks, "", "1膳")
+	e.settle()
+	testkit.Eventually(t, "カテゴリの写し", func() bool { return e.search(&searchv1.SearchProductsRequest{Query: "食器"}).GetTotal() == 3 })
+
+	for query, want := range map[string][]string{
+		"ちゃわん": {bowl}, "チャワン": {bowl}, "お茶碗": {bowl}, "茶わん": {bowl}, "飯碗": {bowl},
+		"湯のみ": {yunomi}, "湯呑み": {yunomi}, "ゆのみ": {yunomi},
+		"お皿": {plate}, "プレート": {plate}, "おさら": {plate},
+		"手拭い": {tenugui}, "てぬぐい": {tenugui}, "赤 手ぬぐい": {tenugui}, "レッド": {tenugui}, "廃番": nil, "白 手ぬぐい": nil,
+		"どらやき": {dorayaki}, "お菓子": {dorayaki}, "わがし": {dorayaki},
+		"器": {plate, yunomi, bowl},
+		// 漢字で探すと、違う漢字の商品は出ない。かなだけの商品は、どちらか分からないので後ろに出す
+		"はし": {chopsticks, bridge}, "箸": {chopsticks}, "橋": {bridge, chopsticks},
+		"ギフト": nil, "'": nil, `\`: nil, "| & !": nil,
+	} {
+		e.want(query, &searchv1.SearchProductsRequest{Query: query}, want...)
+	}
+
+	// 種類の名前と読みを持つ前の版から上げても、探せるようになる。
+	pub := &catalogv1.PublicProduct{Id: cloth.GetProductId()}
+	pub.Skus = append(pub.Skus, cloth.GetSkus()[0])
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE products SET full_text = '', tokens = '', text_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	testkit.Eventually(t, "文の作り直し", func() bool { return e.search(&searchv1.SearchProductsRequest{Query: "ちゃわん"}).GetTotal() == 1 })
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE skus SET name = NULL WHERE product_id = $1`, pub.GetId()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE products SET text_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	red := func() int64 { return e.search(&searchv1.SearchProductsRequest{Query: "赤"}).GetTotal() }
+	testkit.Eventually(t, "名前のない種類", func() bool { return red() == 0 })
+	e.catalog.products.Store(pub.GetId(), pub)
+	testkit.Eventually(t, "種類の名前の補い", func() bool { return red() == 1 })
 }
 
 func TestPopularRatedAndRelated(t *testing.T) {

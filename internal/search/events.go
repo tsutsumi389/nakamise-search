@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
 	catalogv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/catalog/v1"
@@ -85,7 +84,7 @@ func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalo
 		return err
 	}
 	for _, s := range e.GetSkus() {
-		if err := q.SaveSku(ctx, store.SaveSkuParams{ID: s.GetId(), ProductID: p.ID, Active: s.GetActive()}); err != nil {
+		if err := q.SaveSku(ctx, store.SaveSkuParams{ID: s.GetId(), ProductID: p.ID, Active: s.GetActive(), Name: s.GetName()}); err != nil {
 			return err
 		}
 	}
@@ -107,7 +106,7 @@ func rename(ctx context.Context, q *store.Queries, shopID, name string, revision
 	return index(ctx, q, ids...)
 }
 
-// index は、商品、店舗、カテゴリの名前から、探すための文を作り直す。先に LockIndex で占有しておく。
+// index は、商品、種類、店舗、カテゴリの名前から、探すための文を作り直す。先に LockIndex で占有しておく。
 func index(ctx context.Context, q *store.Queries, productIDs ...string) error {
 	rows, err := q.ListCategories(ctx)
 	if err != nil {
@@ -123,12 +122,18 @@ func index(ctx context.Context, q *store.Queries, productIDs ...string) error {
 		if err != nil {
 			return err
 		}
-		texts := []string{p.Name, shop, p.Description}
-		for _, c := range categories.path(p.CategoryID) {
-			texts = append(texts, c.Name)
+		skus, err := q.ListSkuNames(ctx, id)
+		if err != nil {
+			return err
 		}
-		full := normalize(strings.Join(texts, " "))
-		if err := q.SetText(ctx, store.SetTextParams{ID: id, NameText: normalize(p.Name), FullText: full, Grams: gramsOf(full)}); err != nil {
+		d := document{name: p.Name, description: p.Description, labels: append(skus, shop)}
+		for _, c := range categories.path(p.CategoryID) {
+			d.labels = append(d.labels, c.Name)
+		}
+		full, names := d.full(), d.nameTokens()
+		if err := q.SetText(ctx, store.SetTextParams{
+			ID: id, NameText: normalize(p.Name), FullText: full, Tokens: append(gramsOf(full), names...), NameTokens: names, TextVersion: textVersion,
+		}); err != nil {
 			return err
 		}
 	}

@@ -6,6 +6,8 @@ package store
 
 import (
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Category struct {
@@ -28,7 +30,9 @@ type Product struct {
 	Popularity  int64
 	NameText    string
 	FullText    string
-	Grams       []string
+	Tokens      any
+	NameTokens  any
+	TextVersion int64
 }
 
 type Purchase struct {
@@ -57,6 +61,7 @@ type Sku struct {
 	ID        string
 	ProductID string
 	Active    bool
+	Name      pgtype.Text
 }
 
 type Stock struct {

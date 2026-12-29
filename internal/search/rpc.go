@@ -38,6 +38,11 @@ var sorts = map[searchv1.SortOrder]string{
 // 使い回しの計画では、条件のない一覧でも1件しか当たらないと見積もられ、商品が増えると何倍も遅くなる。
 var searchTx = pgx.TxOptions{BeginQuery: "BEGIN READ ONLY; SET LOCAL plan_cache_mode = force_custom_plan"}
 
+// wordTx は、言葉で探すときに、必ず索引を使わせる。
+// 多くの商品に当たる言葉では、PostgreSQL は表を最初から読む計画を選ぶ。大きい tokens を1件ずつ読む時間を見積もらないので、何倍も遅くなる。
+// 計画を機械語に直す時間も、短い検索では無駄になるので止める。
+var wordTx = pgx.TxOptions{BeginQuery: searchTx.BeginQuery + "; SET LOCAL enable_seqscan = off; SET LOCAL jit = off"}
+
 // Handler は SearchService の実装。
 type Handler struct{ DB *pgxpool.Pool }
 
@@ -63,11 +68,11 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	}
 	size = min(size, maxPageSize)
 
-	terms := termsOf(m.GetQuery())
+	c := conditionOf(m.GetQuery())
 	sort, ok := sorts[m.GetSort()]
 	if !ok {
 		sort = "newest"
-		if len(terms) > 0 {
+		if c.query != "" {
 			sort = "relevance"
 		}
 	}
@@ -81,17 +86,21 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	}
 	var rows []store.SearchProductsRow
 	var counts []store.CountByCategoryRow
-	err := pgx.BeginTxFunc(ctx, h.DB, searchTx, func(tx pgx.Tx) (err error) {
+	tx := searchTx
+	if c.query != "" {
+		tx = wordTx
+	}
+	err := pgx.BeginTxFunc(ctx, h.DB, tx, func(tx pgx.Tx) (err error) {
 		q := store.New(tx)
 		rows, err = q.SearchProducts(ctx, store.SearchProductsParams{
-			Grams: gramsOf(terms...), Terms: terms, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+			Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ProductNames: c.productNames, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
 			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip),
 		})
 		if err != nil {
 			return err
 		}
 		counts, err = q.CountByCategory(ctx, store.CountByCategoryParams{
-			Grams: gramsOf(terms...), Terms: terms, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+			Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
 			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(),
 		})
 		return err

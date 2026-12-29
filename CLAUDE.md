@@ -17,7 +17,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 
 ## コードの場所
 
-- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方（`text.go`）、カテゴリと人気の更新（`refresh.go`）。
+- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`synonyms.txt`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
 - `internal/store`: sqlc が作るDBの読み書き。
 - `cmd/server/main.go`: 組み立て。
 
@@ -30,7 +30,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 - 起動、認証、イベント、他のサービスの呼び出しは [nakamise-service-kit](https://github.com/tsutsumi389/nakamise-service-kit) を使い、ここで作り直しません。
 - コメント、エラーの文、コミットの文は日本語で書きます。
 - `SearchProducts` と `CountByCategory` の絞り込みの条件は、必ず揃えます。
-- `text.go` の揃え方を変えたら、保存している文も作り直す移行を足します。
+- 揃え方、読みの印、辞書の版を変えたら、`text.go` の `textVersion` を増やします。保存している文は、起動した後に作り直されます。`synonyms.txt` は探すときだけ使うので、増やさなくて構いません。
 
 ## 他のリポジトリと合わせる変更
 
