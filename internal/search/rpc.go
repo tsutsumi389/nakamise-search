@@ -24,6 +24,9 @@ const (
 	maxQuery     = 200
 	defaultLimit = 8
 	maxLimit     = 20
+	// おすすめのもとにする商品と、まとめて取る商品の数。
+	maxSeeds = 20
+	maxBatch = 100
 )
 
 var sorts = map[searchv1.SortOrder]string{
@@ -131,11 +134,7 @@ func (h *Handler) ListRelatedProducts(ctx context.Context, req *connect.Request[
 	if _, err := uuid.Parse(req.Msg.GetProductId()); err != nil {
 		return nil, invalid("product_id が正しくありません")
 	}
-	limit := int(req.Msg.GetLimit())
-	if limit <= 0 {
-		limit = defaultLimit
-	}
-	rows, err := store.New(h.DB).ListRelatedProducts(ctx, store.ListRelatedProductsParams{ProductID: req.Msg.GetProductId(), MaxRows: int32(min(limit, maxLimit))})
+	rows, err := store.New(h.DB).ListRelatedProducts(ctx, store.ListRelatedProductsParams{ProductID: req.Msg.GetProductId(), MaxRows: limitOf(req.Msg.GetLimit())})
 	if err != nil {
 		return nil, err
 	}
@@ -144,6 +143,66 @@ func (h *Handler) ListRelatedProducts(ctx context.Context, req *connect.Request[
 		res.Products = append(res.Products, toProto(r))
 	}
 	return connect.NewResponse(res), nil
+}
+
+func (h *Handler) ListRecommendedProducts(ctx context.Context, req *connect.Request[searchv1.ListRecommendedProductsRequest]) (*connect.Response[searchv1.ListRecommendedProductsResponse], error) {
+	ids, limit := req.Msg.GetProductIds(), limitOf(req.Msg.GetLimit())
+	if err := checkIDs(ids, maxSeeds); err != nil {
+		return nil, err
+	}
+	res := &searchv1.ListRecommendedProductsResponse{}
+	if len(ids) == 0 {
+		rows, err := store.New(h.DB).ListPopularProducts(ctx, limit)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range rows {
+			res.Products = append(res.Products, toProto(store.ListRelatedProductsRow(r)))
+		}
+		return connect.NewResponse(res), nil
+	}
+	rows, err := store.New(h.DB).ListRecommendedProducts(ctx, store.ListRecommendedProductsParams{ProductIds: ids, MaxRows: limit})
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		res.Products = append(res.Products, toProto(store.ListRelatedProductsRow(r)))
+	}
+	return connect.NewResponse(res), nil
+}
+
+func (h *Handler) BatchGetProducts(ctx context.Context, req *connect.Request[searchv1.BatchGetProductsRequest]) (*connect.Response[searchv1.BatchGetProductsResponse], error) {
+	if err := checkIDs(req.Msg.GetProductIds(), maxBatch); err != nil {
+		return nil, err
+	}
+	rows, err := store.New(h.DB).ListProductsByIDs(ctx, req.Msg.GetProductIds())
+	if err != nil {
+		return nil, err
+	}
+	res := &searchv1.BatchGetProductsResponse{}
+	for _, r := range rows {
+		res.Products = append(res.Products, toProto(store.ListRelatedProductsRow(r)))
+	}
+	return connect.NewResponse(res), nil
+}
+
+func limitOf(n int32) int32 {
+	if n <= 0 {
+		return defaultLimit
+	}
+	return min(n, maxLimit)
+}
+
+func checkIDs(ids []string, most int) error {
+	if len(ids) > most {
+		return invalid("product_ids は" + strconv.Itoa(most) + "件までです")
+	}
+	for _, id := range ids {
+		if _, err := uuid.Parse(id); err != nil {
+			return invalid("product_ids が正しくありません")
+		}
+	}
+	return nil
 }
 
 func toProto(r store.ListRelatedProductsRow) *searchv1.ProductHit {

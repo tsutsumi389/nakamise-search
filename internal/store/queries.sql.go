@@ -211,6 +211,118 @@ func (q *Queries) ListOldTextProducts(ctx context.Context, arg ListOldTextProduc
 	return items, nil
 }
 
+const listPopularProducts = `-- name: ListPopularProducts :many
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
+WHERE p.published AND p.min_price_yen > 0 AND p.popularity > 0
+    AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+ORDER BY p.popularity DESC, p.id DESC LIMIT $1
+`
+
+type ListPopularProductsRow struct {
+	ID          string
+	ShopID      string
+	ShopName    string
+	Name        string
+	CategoryID  string
+	ImageUrl    string
+	MinPriceYen int64
+	MaxPriceYen int64
+	InStock     bool
+	ReviewCount int64
+	RatingSum   int64
+}
+
+// 直近90日に売れた商品だけを、売れた数の順に返す。
+func (q *Queries) ListPopularProducts(ctx context.Context, maxRows int32) ([]ListPopularProductsRow, error) {
+	rows, err := q.db.Query(ctx, listPopularProducts, maxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListPopularProductsRow
+	for rows.Next() {
+		var i ListPopularProductsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ShopID,
+			&i.ShopName,
+			&i.Name,
+			&i.CategoryID,
+			&i.ImageUrl,
+			&i.MinPriceYen,
+			&i.MaxPriceYen,
+			&i.InStock,
+			&i.ReviewCount,
+			&i.RatingSum,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listProductsByIDs = `-- name: ListProductsByIDs :many
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
+    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
+WHERE p.published AND p.min_price_yen > 0 AND p.id = ANY($1::uuid[])
+ORDER BY array_position($1::uuid[], p.id)
+`
+
+type ListProductsByIDsRow struct {
+	ID          string
+	ShopID      string
+	ShopName    string
+	Name        string
+	CategoryID  string
+	ImageUrl    string
+	MinPriceYen int64
+	MaxPriceYen int64
+	InStock     bool
+	ReviewCount int64
+	RatingSum   int64
+}
+
+// 渡した順に返す。
+func (q *Queries) ListProductsByIDs(ctx context.Context, productIds []string) ([]ListProductsByIDsRow, error) {
+	rows, err := q.db.Query(ctx, listProductsByIDs, productIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListProductsByIDsRow
+	for rows.Next() {
+		var i ListProductsByIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ShopID,
+			&i.ShopName,
+			&i.Name,
+			&i.CategoryID,
+			&i.ImageUrl,
+			&i.MinPriceYen,
+			&i.MaxPriceYen,
+			&i.InStock,
+			&i.ReviewCount,
+			&i.RatingSum,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listProductsWithoutSkuNames = `-- name: ListProductsWithoutSkuNames :many
 SELECT p.id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
 WHERE p.published AND EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL) ORDER BY p.id
@@ -237,6 +349,86 @@ func (q *Queries) ListProductsWithoutSkuNames(ctx context.Context) ([]string, er
 	return items, nil
 }
 
+const listRecommendedProducts = `-- name: ListRecommendedProducts :many
+WITH seeds AS (
+    SELECT p.id, p.category_id, 1.0::float8 / t.place AS weight
+    FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, place) JOIN products p ON p.id = t.id
+), interests AS (
+    SELECT category_id, sum(weight) AS weight FROM seeds WHERE category_id <> '' GROUP BY category_id
+), pairs AS (
+    SELECT s.id, s.weight, b.product_id, count(*) AS times
+    FROM seeds s JOIN purchases a ON a.product_id = s.id JOIN purchases b ON b.order_id = a.order_id AND b.product_id <> a.product_id
+    GROUP BY s.id, s.weight, b.product_id
+), together AS (
+    SELECT product_id, sum(weight * least(times, 5)) AS weight FROM pairs GROUP BY product_id
+), scored AS (
+    SELECT p.id, p.category_id, p.popularity, coalesce(i.weight, 0) + coalesce(g.weight, 0) AS score
+    FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN interests i ON i.category_id = p.category_id LEFT JOIN together g ON g.product_id = p.id
+    WHERE p.published AND p.min_price_yen > 0 AND p.id <> ALL($1::uuid[])
+        AND (p.category_id IN (SELECT category_id FROM interests) OR p.id IN (SELECT product_id FROM together))
+        AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+), ranked AS (
+    SELECT id, score / row_number() OVER (PARTITION BY category_id ORDER BY score DESC, popularity DESC, id DESC) AS score FROM scored
+)
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM ranked k JOIN products p ON p.id = k.id JOIN shops s ON s.shop_id = p.shop_id LEFT JOIN ratings r ON r.product_id = p.id
+ORDER BY k.score DESC, p.popularity DESC, p.id DESC LIMIT $2
+`
+
+type ListRecommendedProductsParams struct {
+	ProductIds []string
+	MaxRows    int32
+}
+
+type ListRecommendedProductsRow struct {
+	ID          string
+	ShopID      string
+	ShopName    string
+	Name        string
+	CategoryID  string
+	ImageUrl    string
+	MinPriceYen int64
+	MaxPriceYen int64
+	InStock     bool
+	ReviewCount int64
+	RatingSum   int64
+}
+
+// もとの商品と同じカテゴリの商品と、一緒に買われた商品に点を付け、在庫のあるものを点の順に返す。もとの商品は、先にあるものほど重い。
+// 1つのカテゴリばかりにならないよう、カテゴリの中の順位で点を割ってから並べる。
+func (q *Queries) ListRecommendedProducts(ctx context.Context, arg ListRecommendedProductsParams) ([]ListRecommendedProductsRow, error) {
+	rows, err := q.db.Query(ctx, listRecommendedProducts, arg.ProductIds, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRecommendedProductsRow
+	for rows.Next() {
+		var i ListRecommendedProductsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ShopID,
+			&i.ShopName,
+			&i.Name,
+			&i.CategoryID,
+			&i.ImageUrl,
+			&i.MinPriceYen,
+			&i.MaxPriceYen,
+			&i.InStock,
+			&i.ReviewCount,
+			&i.RatingSum,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRelatedProducts = `-- name: ListRelatedProducts :many
 WITH together AS (
     SELECT b.product_id, count(*) AS times
@@ -249,7 +441,7 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id LEFT JOIN together g ON g.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id <> $1
     AND (g.times > 0 OR p.category_id = (SELECT c.category_id FROM products c WHERE c.id = $1))
-ORDER BY coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT $2
+ORDER BY in_stock DESC, coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT $2
 `
 
 type ListRelatedProductsParams struct {
@@ -271,7 +463,7 @@ type ListRelatedProductsRow struct {
 	RatingSum   int64
 }
 
-// 一緒に買われた回数の多い順に返し、足りなければ同じカテゴリの人気の順で補う。
+// 在庫のある商品を先に、一緒に買われた回数の多い順に返し、足りなければ同じカテゴリの人気の順で補う。
 func (q *Queries) ListRelatedProducts(ctx context.Context, arg ListRelatedProductsParams) ([]ListRelatedProductsRow, error) {
 	rows, err := q.db.Query(ctx, listRelatedProducts, arg.ProductID, arg.MaxRows)
 	if err != nil {
