@@ -136,7 +136,7 @@ WHERE p.published AND p.min_price_yen > 0
     AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
 GROUP BY p.category_id ORDER BY p.category_id;
 
--- 一緒に買われた回数の多い順に返し、足りなければ同じカテゴリの人気の順で補う。
+-- 在庫のある商品を先に、一緒に買われた回数の多い順に返し、足りなければ同じカテゴリの人気の順で補う。
 -- name: ListRelatedProducts :many
 WITH together AS (
     SELECT b.product_id, count(*) AS times
@@ -149,4 +149,50 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id LEFT JOIN together g ON g.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id <> sqlc.arg(product_id)
     AND (g.times > 0 OR p.category_id = (SELECT c.category_id FROM products c WHERE c.id = sqlc.arg(product_id)))
-ORDER BY coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
+ORDER BY in_stock DESC, coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
+
+-- もとの商品と同じカテゴリの商品と、一緒に買われた商品に点を付け、在庫のあるものを点の順に返す。もとの商品は、先にあるものほど重い。
+-- 1つのカテゴリばかりにならないよう、カテゴリの中の順位で点を割ってから並べる。
+-- name: ListRecommendedProducts :many
+WITH seeds AS (
+    SELECT p.id, p.category_id, 1.0::float8 / t.place AS weight
+    FROM unnest(sqlc.arg(product_ids)::uuid[]) WITH ORDINALITY AS t(id, place) JOIN products p ON p.id = t.id
+), interests AS (
+    SELECT category_id, sum(weight) AS weight FROM seeds WHERE category_id <> '' GROUP BY category_id
+), pairs AS (
+    SELECT s.id, s.weight, b.product_id, count(*) AS times
+    FROM seeds s JOIN purchases a ON a.product_id = s.id JOIN purchases b ON b.order_id = a.order_id AND b.product_id <> a.product_id
+    GROUP BY s.id, s.weight, b.product_id
+), together AS (
+    SELECT product_id, sum(weight * least(times, 5)) AS weight FROM pairs GROUP BY product_id
+), scored AS (
+    SELECT p.id, p.category_id, p.popularity, coalesce(i.weight, 0) + coalesce(g.weight, 0) AS score
+    FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN interests i ON i.category_id = p.category_id LEFT JOIN together g ON g.product_id = p.id
+    WHERE p.published AND p.min_price_yen > 0 AND p.id <> ALL(sqlc.arg(product_ids)::uuid[])
+        AND (p.category_id IN (SELECT category_id FROM interests) OR p.id IN (SELECT product_id FROM together))
+        AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+), ranked AS (
+    SELECT id, score / row_number() OVER (PARTITION BY category_id ORDER BY score DESC, popularity DESC, id DESC) AS score FROM scored
+)
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM ranked k JOIN products p ON p.id = k.id JOIN shops s ON s.shop_id = p.shop_id LEFT JOIN ratings r ON r.product_id = p.id
+ORDER BY k.score DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
+
+-- 直近90日に売れた商品だけを、売れた数の順に返す。
+-- name: ListPopularProducts :many
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
+WHERE p.published AND p.min_price_yen > 0 AND p.popularity > 0
+    AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+ORDER BY p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
+
+-- 渡した順に返す。
+-- name: ListProductsByIDs :many
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
+    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
+FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
+WHERE p.published AND p.min_price_yen > 0 AND p.id = ANY(sqlc.arg(product_ids)::uuid[])
+ORDER BY array_position(sqlc.arg(product_ids)::uuid[], p.id);

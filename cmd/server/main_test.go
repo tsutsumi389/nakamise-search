@@ -292,3 +292,82 @@ func TestPopularRatedAndRelated(t *testing.T) {
 		}
 	}
 }
+
+func TestRecommendedAndBatch(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "店"})
+	e.publish("b", &sellerv1.ShopClosed{Revision: 1})
+	ids := map[string]string{}
+	add := func(shop, name, category string, stock int64) {
+		p := product(name, category, 1, 100, same)
+		ids[name] = p.GetProductId()
+		e.publish(shop, p)
+		e.publish(shop, &inventoryv1.StockChanged{SkuId: p.GetSkus()[0].GetId(), Available: stock, Revision: 1})
+	}
+	for _, name := range []string{"椀1", "椀2", "椀3", "椀4"} {
+		add("a", name, cups, 5)
+	}
+	add("a", "売り切れの椀", cups, 0)
+	add("a", "菓子1", sweets, 5)
+	add("a", "菓子2", sweets, 5)
+	add("a", "箸", "", 5)
+	add("a", "ふきん", "", 5)
+	add("b", "退店した店の椀", cups, 5)
+	of := func(list ...string) (res []string) {
+		for _, name := range list {
+			res = append(res, ids[name])
+		}
+		return res
+	}
+	recommend := func(limit int32, from ...string) []string {
+		t.Helper()
+		r, err := e.c.ListRecommendedProducts(t.Context(), connect.NewRequest(&searchv1.ListRecommendedProductsRequest{ProductIds: of(from...), Limit: limit}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return names(r.Msg.GetProducts())
+	}
+	want := func(what string, got []string, want ...string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: got %v, want %v", what, got, want)
+		}
+	}
+	e.settle()
+	want("まだ売れていない", recommend(0))
+	want("同じカテゴリ", recommend(0, "椀1"), "椀4", "椀3", "椀2")
+	want("先に渡した商品ほど重く、カテゴリは混ぜる", recommend(3, "椀1", "菓子1"), "椀4", "菓子2", "椀3")
+	want("カテゴリのない商品だけ", recommend(0, "箸"))
+
+	order := func(list ...string) {
+		o := &orderv1.SellerOrder{}
+		for _, id := range of(list...) {
+			o.Lines = append(o.Lines, &orderv1.OrderLine{ProductId: id, Quantity: 1})
+		}
+		e.publish("", &orderv1.OrderConfirmed{OrderId: newID(), SellerOrders: []*orderv1.SellerOrder{o}})
+	}
+	order("椀1", "箸")
+	order("椀1", "箸", "椀2")
+	order("箸")
+	e.settle()
+	want("一緒に買われた商品が先", recommend(3, "椀1"), "箸", "椀2", "椀4")
+	testkit.Eventually(t, "人気の順", func() bool { return slices.Equal(recommend(0), []string{"箸", "椀1", "椀2"}) })
+
+	batch := of("箸", "売り切れの椀", "退店した店の椀", "椀1", "箸")
+	r, err := e.c.BatchGetProducts(t.Context(), connect.NewRequest(&searchv1.BatchGetProductsRequest{ProductIds: append(batch, newID())}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want("渡した順", names(r.Msg.GetProducts()), "箸", "売り切れの椀", "椀1")
+	if r.Msg.GetProducts()[0].GetInStock() != true || r.Msg.GetProducts()[1].GetInStock() != false {
+		t.Fatalf("在庫: got %v", r.Msg)
+	}
+	for _, list := range [][]string{{"x"}, slices.Repeat([]string{newID()}, 101)} {
+		if _, err := e.c.BatchGetProducts(t.Context(), connect.NewRequest(&searchv1.BatchGetProductsRequest{ProductIds: list})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("got %v", err)
+		}
+	}
+	if _, err := e.c.ListRecommendedProducts(t.Context(), connect.NewRequest(&searchv1.ListRecommendedProductsRequest{ProductIds: slices.Repeat([]string{newID()}, 21)})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Errorf("got %v", err)
+	}
+}
