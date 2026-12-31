@@ -24,7 +24,7 @@ const (
 	maxQuery     = 200
 	defaultLimit = 8
 	maxLimit     = 20
-	// おすすめのもとにする商品と、まとめて取る商品の数。
+	// おすすめと並べ方のもとにする商品と、まとめて取る商品の数。
 	maxSeeds = 20
 	maxBatch = 100
 )
@@ -65,6 +65,10 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	if m.GetMinPriceYen() < 0 || m.GetMaxPriceYen() < 0 || m.GetMinRatingX10() < 0 || m.GetMinRatingX10() > 50 {
 		return nil, invalid("絞り込みの値が正しくありません")
 	}
+	liked := m.GetLikedProductIds()
+	if err := checkIDs("liked_product_ids", liked, maxSeeds); err != nil {
+		return nil, err
+	}
 	size := int(m.GetPageSize())
 	if size <= 0 {
 		size = defaultPageSize
@@ -75,9 +79,12 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	sort, ok := sorts[m.GetSort()]
 	if !ok {
 		sort = "newest"
-		if c.query != "" {
+		if c.query != "" || len(liked) > 0 {
 			sort = "relevance"
 		}
+	}
+	if sort != "relevance" {
+		liked = nil // 選んだ並べ方は変えない
 	}
 	var under []string
 	if m.GetCategoryId() != "" {
@@ -97,7 +104,7 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 		q := store.New(tx)
 		rows, err = q.SearchProducts(ctx, store.SearchProductsParams{
 			Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ProductNames: c.productNames, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
-			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip),
+			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip), LikedIds: liked,
 		})
 		if err != nil {
 			return err
@@ -147,7 +154,7 @@ func (h *Handler) ListRelatedProducts(ctx context.Context, req *connect.Request[
 
 func (h *Handler) ListRecommendedProducts(ctx context.Context, req *connect.Request[searchv1.ListRecommendedProductsRequest]) (*connect.Response[searchv1.ListRecommendedProductsResponse], error) {
 	ids, limit := req.Msg.GetProductIds(), limitOf(req.Msg.GetLimit())
-	if err := checkIDs(ids, maxSeeds); err != nil {
+	if err := checkIDs("product_ids", ids, maxSeeds); err != nil {
 		return nil, err
 	}
 	res := &searchv1.ListRecommendedProductsResponse{}
@@ -172,7 +179,7 @@ func (h *Handler) ListRecommendedProducts(ctx context.Context, req *connect.Requ
 }
 
 func (h *Handler) BatchGetProducts(ctx context.Context, req *connect.Request[searchv1.BatchGetProductsRequest]) (*connect.Response[searchv1.BatchGetProductsResponse], error) {
-	if err := checkIDs(req.Msg.GetProductIds(), maxBatch); err != nil {
+	if err := checkIDs("product_ids", req.Msg.GetProductIds(), maxBatch); err != nil {
 		return nil, err
 	}
 	rows, err := store.New(h.DB).ListProductsByIDs(ctx, req.Msg.GetProductIds())
@@ -193,13 +200,13 @@ func limitOf(n int32) int32 {
 	return min(n, maxLimit)
 }
 
-func checkIDs(ids []string, most int) error {
+func checkIDs(field string, ids []string, most int) error {
 	if len(ids) > most {
-		return invalid("product_ids は" + strconv.Itoa(most) + "件までです")
+		return invalid(field + " は" + strconv.Itoa(most) + "件までです")
 	}
 	for _, id := range ids {
 		if _, err := uuid.Parse(id); err != nil {
-			return invalid("product_ids が正しくありません")
+			return invalid(field + " が正しくありません")
 		}
 	}
 	return nil

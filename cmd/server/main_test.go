@@ -371,3 +371,82 @@ func TestRecommendedAndBatch(t *testing.T) {
 		t.Errorf("got %v", err)
 	}
 }
+
+func TestSearchForEachPerson(t *testing.T) {
+	e := start(t)
+	ids := map[string]string{}
+	for _, shop := range []string{"a", "b", "c"} {
+		e.publish(shop, &sellerv1.ShopApproved{Revision: 1, Name: "店" + shop})
+	}
+	add := func(shop, name, category string, price int64) {
+		p := product(name, category, 1, price, func(p *catalogv1.ProductChanged) {
+			if name == "箱" {
+				p.Content.Description = "椀を入れます。"
+			}
+		})
+		ids[name] = p.GetProductId()
+		e.publish(shop, p)
+	}
+	add("c", "売れた椀", tableware, 900)
+	add("a", "見た椀", cups, 8000)
+	add("b", "見た菓子", sweets, 500)
+	add("c", "高い椀", cups, 9000)
+	add("c", "安い椀", cups, 900)
+	add("a", "同じ店の椀", tableware, 900)
+	add("c", "菓子の椀", sweets, 500)
+	add("c", "箱", cups, 8000)
+	order := func(n int64, list ...string) {
+		o := &orderv1.SellerOrder{}
+		for _, name := range list {
+			o.Lines = append(o.Lines, &orderv1.OrderLine{ProductId: ids[name], Quantity: n})
+		}
+		e.publish("", &orderv1.OrderConfirmed{OrderId: newID(), SellerOrders: []*orderv1.SellerOrder{o}})
+	}
+	order(50, "売れた椀")
+	e.settle()
+	bowls := func(liked ...string) *searchv1.SearchProductsRequest {
+		m := &searchv1.SearchProductsRequest{Query: "椀"}
+		for _, name := range liked {
+			m.LikedProductIds = append(m.LikedProductIds, ids[name])
+		}
+		return m
+	}
+	testkit.Eventually(t, "人気の順", func() bool { return e.search(bowls()).GetProducts()[0].GetName() == "売れた椀" })
+	e.want("見ていない人", bowls(), "売れた椀", "菓子の椀", "同じ店の椀", "安い椀", "高い椀", "見た椀", "箱")
+	// よく売れた商品は追い越さない。言葉が商品名にない「箱」は、近くても後ろのまま。
+	e.want("椀を見た人", bowls("見た椀"), "売れた椀", "見た椀", "高い椀", "同じ店の椀", "安い椀", "菓子の椀", "箱")
+	e.want("先にあるものほど重い", bowls("見た菓子", "見た椀"), "売れた椀", "菓子の椀", "見た椀", "高い椀", "同じ店の椀", "安い椀", "箱")
+
+	m := bowls("見た椀")
+	m.Sort = searchv1.SortOrder_SORT_ORDER_PRICE_DESC
+	e.want("選んだ並べ方は変えない", m, "高い椀", "箱", "見た椀", "同じ店の椀", "安い椀", "売れた椀", "菓子の椀")
+	m = bowls("見た椀")
+	m.Query, m.CategoryId = "", tableware
+	e.want("言葉のない一覧", m, "売れた椀", "見た椀", "箱", "高い椀", "同じ店の椀", "安い椀")
+
+	order(1, "見た菓子", "安い椀")
+	e.settle()
+	testkit.Eventually(t, "人気の更新", func() bool {
+		return e.search(&searchv1.SearchProductsRequest{Query: "椀", Sort: searchv1.SortOrder_SORT_ORDER_POPULAR}).GetProducts()[1].GetName() == "安い椀"
+	})
+	e.want("一緒に買われた商品", bowls("見た菓子"), "売れた椀", "菓子の椀", "安い椀", "同じ店の椀", "高い椀", "見た椀", "箱")
+
+	var got []string
+	for m := bowls("見た椀"); ; {
+		m.PageSize = 2
+		r := e.search(m)
+		got = append(got, names(r.GetProducts())...)
+		if m.PageToken = r.GetNextPageToken(); m.PageToken == "" {
+			break
+		}
+	}
+	if want := names(e.search(bowls("見た椀")).GetProducts()); !slices.Equal(got, want) {
+		t.Fatalf("ページに分けると並びが変わります: got %v, want %v", got, want)
+	}
+	for _, list := range [][]string{{"x"}, slices.Repeat([]string{newID()}, 21)} {
+		if _, err := e.c.SearchProducts(t.Context(), connect.NewRequest(&searchv1.SearchProductsRequest{LikedProductIds: list})); connect.CodeOf(err) != connect.CodeInvalidArgument {
+			t.Errorf("got %v", err)
+		}
+	}
+	e.want("なくなった商品だけ", &searchv1.SearchProductsRequest{Query: "箱", LikedProductIds: []string{newID()}}, "箱")
+}
