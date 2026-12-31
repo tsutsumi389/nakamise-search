@@ -655,37 +655,57 @@ func (q *Queries) SaveSku(ctx context.Context, arg SaveSkuParams) error {
 }
 
 const searchProducts = `-- name: SearchProducts :many
+WITH liked AS (
+    SELECT p.id, p.category_id, p.shop_id, p.min_price_yen, (1.0 / t.place / sum(1.0 / t.place) OVER ())::float8 AS weight
+    FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, place) JOIN products p ON p.id = t.id
+), liked_categories AS (
+    -- 値段は、比で近さを測るので、対数の平均にする。
+    SELECT category_id, sum(weight) AS weight, sum(weight * ln(min_price_yen)) / sum(weight) AS price
+    FROM liked WHERE category_id <> '' AND min_price_yen > 0 GROUP BY category_id
+), liked_shops AS (
+    SELECT shop_id, sum(weight) AS weight FROM liked GROUP BY shop_id
+), pairs AS (
+    SELECT l.id, l.weight, b.product_id, count(*) AS times
+    FROM liked l JOIN purchases a ON a.product_id = l.id JOIN purchases b ON b.order_id = a.order_id AND b.product_id <> a.product_id
+    GROUP BY l.id, l.weight, b.product_id
+), together AS (
+    SELECT product_id, sum(weight * least(times, 5) / 5) AS weight FROM pairs GROUP BY product_id
+)
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
     EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
+    LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0
-    AND ($1::text = '' OR p.tokens @@ $1::text::tsquery)
-    AND (NOT $2::boolean OR NOT EXISTS (
-        SELECT FROM generate_subscripts($3::text[], 1) AS i
-        WHERE length(($3::text[])[i]) > 2 AND strpos(p.name_text, ($3::text[])[i]) = 0
-            AND NOT p.name_tokens @@ ($4::text[]::tsquery[])[i] AND strpos(p.full_text, ($3::text[])[i]) = 0
-            AND NOT (($5::text[])[i] <> '' AND p.tokens @@ ($5::text[]::tsquery[])[i])))
-    AND (NOT $6::boolean OR p.category_id = ANY($7::text[]))
-    AND ($8::text = '' OR p.shop_id = $8)
-    AND p.max_price_yen >= $9 AND ($10::bigint = 0 OR p.min_price_yen <= $10)
-    AND ($11::bigint = 0 OR r.rating_sum * 10 >= $11 * r.review_count)
-    AND (NOT $12::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
+    AND ($2::text = '' OR p.tokens @@ $2::text::tsquery)
+    AND (NOT $3::boolean OR NOT EXISTS (
+        SELECT FROM generate_subscripts($4::text[], 1) AS i
+        WHERE length(($4::text[])[i]) > 2 AND strpos(p.name_text, ($4::text[])[i]) = 0
+            AND NOT p.name_tokens @@ ($5::text[]::tsquery[])[i] AND strpos(p.full_text, ($4::text[])[i]) = 0
+            AND NOT (($6::text[])[i] <> '' AND p.tokens @@ ($6::text[]::tsquery[])[i])))
+    AND (NOT $7::boolean OR p.category_id = ANY($8::text[]))
+    AND ($9::text = '' OR p.shop_id = $9)
+    AND p.max_price_yen >= $10 AND ($11::bigint = 0 OR p.min_price_yen <= $11)
+    AND ($12::bigint = 0 OR r.rating_sum * 10 >= $12 * r.review_count)
+    AND (NOT $13::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
 ORDER BY
     -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
-    CASE WHEN $13::text = 'relevance' THEN (
-        SELECT sum(CASE WHEN strpos(p.name_text, ($3::text[])[i]) > 0 THEN 2 WHEN p.name_tokens @@ ($14::text[]::tsquery[])[i] THEN 1 ELSE 0 END)
-        FROM generate_subscripts($3::text[], 1) AS i) END DESC,
-    CASE WHEN $13 = 'price_asc' THEN p.min_price_yen END,
-    CASE WHEN $13 = 'price_desc' THEN p.min_price_yen END DESC,
-    CASE WHEN $13 = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
-    CASE WHEN $13 = 'rating' THEN coalesce(r.review_count, 0) END DESC,
-    CASE WHEN $13 IN ('relevance', 'popular') THEN p.popularity END DESC,
+    CASE WHEN $14::text = 'relevance' THEN (
+        SELECT sum(CASE WHEN strpos(p.name_text, ($4::text[])[i]) > 0 THEN 2 WHEN p.name_tokens @@ ($15::text[]::tsquery[])[i] THEN 1 ELSE 0 END)
+        FROM generate_subscripts($4::text[], 1) AS i) END DESC,
+    CASE WHEN $14 = 'price_asc' THEN p.min_price_yen END,
+    CASE WHEN $14 = 'price_desc' THEN p.min_price_yen END DESC,
+    CASE WHEN $14 = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
+    CASE WHEN $14 = 'rating' THEN coalesce(r.review_count, 0) END DESC,
+    CASE WHEN $14 = 'relevance' THEN ln(1 + p.popularity::float8) + 3 * (
+        coalesce(0.5 * lc.weight * exp(-abs(ln(p.min_price_yen::float8) - lc.price)), 0) + coalesce(0.3 * g.weight, 0) + coalesce(0.2 * ls.weight, 0)) END DESC,
+    CASE WHEN $14 = 'popular' THEN p.popularity END DESC,
     p.id DESC
-LIMIT $15 OFFSET $16
+LIMIT $16 OFFSET $17
 `
 
 type SearchProductsParams struct {
+	LikedIds     []string
 	Query        string
 	HasLongTerm  bool
 	Terms        []string
@@ -724,8 +744,14 @@ type SearchProductsRow struct {
 // 式は、1件ごとに読み直さないように、配列ごと tsquery にする。
 // 探す言葉がないときは、tokens と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
 // 並べ方は、どれも最後に新しい順で揃える。
+// liked（見た商品など）があれば、近さを 0 から 1 で付ける。先にあるものほど重い。
+//
+//	同じカテゴリで値段も近い: 0.5、一緒に買われている（5回で頭打ち）: 0.3、同じ店舗: 0.2
+//
+// 近さは売れた数と合わせて使い、近さ 1 は、売れた数の約20倍（e の3乗）にあたる。よく売れている商品を、少し近いだけの商品が追い越さない。
 func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) ([]SearchProductsRow, error) {
 	rows, err := q.db.Query(ctx, searchProducts,
+		arg.LikedIds,
 		arg.Query,
 		arg.HasLongTerm,
 		arg.Terms,

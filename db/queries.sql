@@ -89,11 +89,31 @@ WHERE p.id = t.id AND p.popularity <> t.units;
 -- 式は、1件ごとに読み直さないように、配列ごと tsquery にする。
 -- 探す言葉がないときは、tokens と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
 -- 並べ方は、どれも最後に新しい順で揃える。
+-- liked（見た商品など）があれば、近さを 0 から 1 で付ける。先にあるものほど重い。
+--   同じカテゴリで値段も近い: 0.5、一緒に買われている（5回で頭打ち）: 0.3、同じ店舗: 0.2
+-- 近さは売れた数と合わせて使い、近さ 1 は、売れた数の約20倍（e の3乗）にあたる。よく売れている商品を、少し近いだけの商品が追い越さない。
 -- name: SearchProducts :many
+WITH liked AS (
+    SELECT p.id, p.category_id, p.shop_id, p.min_price_yen, (1.0 / t.place / sum(1.0 / t.place) OVER ())::float8 AS weight
+    FROM unnest(sqlc.arg(liked_ids)::uuid[]) WITH ORDINALITY AS t(id, place) JOIN products p ON p.id = t.id
+), liked_categories AS (
+    -- 値段は、比で近さを測るので、対数の平均にする。
+    SELECT category_id, sum(weight) AS weight, sum(weight * ln(min_price_yen)) / sum(weight) AS price
+    FROM liked WHERE category_id <> '' AND min_price_yen > 0 GROUP BY category_id
+), liked_shops AS (
+    SELECT shop_id, sum(weight) AS weight FROM liked GROUP BY shop_id
+), pairs AS (
+    SELECT l.id, l.weight, b.product_id, count(*) AS times
+    FROM liked l JOIN purchases a ON a.product_id = l.id JOIN purchases b ON b.order_id = a.order_id AND b.product_id <> a.product_id
+    GROUP BY l.id, l.weight, b.product_id
+), together AS (
+    SELECT product_id, sum(weight * least(times, 5) / 5) AS weight FROM pairs GROUP BY product_id
+)
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
     EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
+    LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0
     AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
     AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
@@ -115,7 +135,9 @@ ORDER BY
     CASE WHEN sqlc.arg(sort) = 'price_desc' THEN p.min_price_yen END DESC,
     CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
     CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.review_count, 0) END DESC,
-    CASE WHEN sqlc.arg(sort) IN ('relevance', 'popular') THEN p.popularity END DESC,
+    CASE WHEN sqlc.arg(sort) = 'relevance' THEN ln(1 + p.popularity::float8) + 3 * (
+        coalesce(0.5 * lc.weight * exp(-abs(ln(p.min_price_yen::float8) - lc.price)), 0) + coalesce(0.3 * g.weight, 0) + coalesce(0.2 * ls.weight, 0)) END DESC,
+    CASE WHEN sqlc.arg(sort) = 'popular' THEN p.popularity END DESC,
     p.id DESC
 LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip);
 
