@@ -33,6 +33,7 @@ type Product struct {
 	Tokens      any
 	NameTokens  any
 	TextVersion int64
+	OptionNames []string
 }
 
 type Purchase struct {
@@ -68,4 +69,10 @@ type Stock struct {
 	SkuID     string
 	Available int64
 	Revision  int64
+}
+
+type Word struct {
+	ProductID string
+	Word      string
+	Reading   string
 }

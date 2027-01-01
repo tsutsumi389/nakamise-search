@@ -41,7 +41,7 @@ func (r *Refresher) Run(ctx context.Context) error {
 		for _, step := range []struct {
 			what string
 			do   func(context.Context) error
-		}{{"探すための文", r.texts}, {"カテゴリ", r.categories}, {"種類の名前", r.skuNames}, {"人気", r.popularity}} {
+		}{{"探すための文", r.texts}, {"カテゴリ", r.categories}, {"種類と選択肢の名前", r.names}, {"人気", r.popularity}} {
 			if err := step.do(ctx); err != nil && ctx.Err() == nil {
 				r.Log.WarnContext(ctx, step.what+"を新しくできませんでした。後でやり直します", "error", err)
 			}
@@ -74,9 +74,9 @@ func (r *Refresher) texts(ctx context.Context) error {
 	}
 }
 
-// skuNames は、種類の名前を持つ前に受け取った商品の名前を、catalog から取って埋める。
-func (r *Refresher) skuNames(ctx context.Context) error {
-	ids, err := store.New(r.DB).ListProductsWithoutSkuNames(ctx)
+// names は、種類や選択肢の名前を持つ前に受け取った商品の名前を、catalog から取って埋める。
+func (r *Refresher) names(ctx context.Context) error {
+	ids, err := store.New(r.DB).ListProductsWithoutNames(ctx)
 	if err != nil {
 		return err
 	}
@@ -97,6 +97,9 @@ func (r *Refresher) skuNames(ctx context.Context) error {
 				if err := q.FillSkuName(ctx, store.FillSkuNameParams{ID: s.GetId(), Name: s.GetName()}); err != nil {
 					return err
 				}
+			}
+			if err := q.FillOptionNames(ctx, store.FillOptionNamesParams{ID: id, OptionNames: optionNames(res.Msg.GetProduct().GetContent().GetOptions())}); err != nil {
+				return err
 			}
 			return index(ctx, q, id)
 		}); err != nil {

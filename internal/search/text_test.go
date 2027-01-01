@@ -11,7 +11,7 @@ func TestTermsOf(t *testing.T) {
 	for in, want := range map[string][]string{
 		"":              {},
 		"　ｶｯﾌﾟ　カップ かっぷ": {"かっぷ"},
-		"Ｔシャツ BLUE":     {"blue", "tしゃつ"},
+		"Ｔシャツ BLUE":     {"tしゃつ", "blue"},
 		"ヴィンテージ":        {"ゔぃんてーじ"},
 	} {
 		if got := conditionOf(in).terms; !slices.Equal(got, want) {
@@ -74,5 +74,65 @@ func TestTree(t *testing.T) {
 	slices.Sort(got)
 	if !slices.Equal(got, []string{"1", "2", "3"}) || len(c.path("3")) != 3 || len(c.path("5")) > 6 || len(c.path("none")) != 0 {
 		t.Errorf("got %v", got)
+	}
+}
+
+func TestSplitTerms(t *testing.T) {
+	for in, want := range map[string][]string{
+		"藍の皿":         {"藍", "皿"},
+		"白い皿":         {"白", "皿"},
+		"電子レンジで使える茶碗": {"電子レンジ", "茶碗"},
+		"電子レンジ対応":     {"電子レンジ"},
+		"名入れできる茶碗":    {"名入れ", "茶碗"},
+		"割れない皿":       nil,
+		"赤くて丸い皿 お茶碗":  {"赤", "丸", "皿", "お茶碗"},
+		"茶碗":          nil,
+		"どら焼き":        nil,
+		"波もよう":        nil,
+		"母の日":         nil, // 「母」と「日」では、関係のない商品が出る
+		"子ども用":        nil, // 言い換えの辞書にある
+		"てぬくい":        nil,
+		"":            nil,
+		"% の":         nil,
+	} {
+		if got := splitTerms(termsOf(in)); !slices.Equal(got, want) || (got == nil) != (want == nil) {
+			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestKanaOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"tenugui": "てぬぐい", "chawan": "ちゃわん", "tyawan": "ちゃわん", "kitte": "きって", "matcha": "まっちゃ", "konnyaku": "こんにゃく", "senbei": "せんべい", "kinchaku": "きんちゃく",
+		"sara": "さら", "hon'ya": "ほんや", "anna": "あんな",
+		"blue": "", "table": "", "ab": "", "皿sara": "",
+	} {
+		if got, ok := kanaOf(in); got != want || ok != (want != "") {
+			t.Errorf("%s: got %q %v, want %q", in, got, ok, want)
+		}
+	}
+}
+
+func TestVocabulary(t *testing.T) {
+	got := vocabulary("p", []string{"輪つなぎの手ぬぐい", "しょうゆせんべい", "お祝い（紅白蝶結び）"})
+	for word, reading := range map[string]string{"手ぬぐい": "てぬぐい", "輪つなぎ": "わつなぎ", "しょうゆせんべい": "しょうゆせんべい", "せんべい": "せんべい", "お祝い": "おいわい"} {
+		if i := slices.Index(got.Words, word); i < 0 || got.Readings[i] != reading {
+			t.Errorf("%s がありません: %q %q", word, got.Words, got.Readings)
+		}
+	}
+}
+
+func TestCorrect(t *testing.T) {
+	var list []store.ListWordsRow
+	for i, w := range []string{"手ぬぐい", "どら焼き", "金平糖", "せんべい", "茶碗", "ふろしき", "丸皿", "皿", "橋", "ふろしき包み"} {
+		list = append(list, store.ListWordsRow{Word: w, Reading: words().reading(w), Products: int64(10 - i)})
+	}
+	for in, want := range map[string]string{
+		"てぬくい": "手ぬぐい", "てぬぐ": "手ぬぐい", "ドラヤギ": "どら焼き", "どら燒き": "どら焼き", "こんぺいとお": "金平糖", "せんべえ": "せんべい", "てぐぬい": "手ぬぐい",
+		"ちゃわ": "茶碗", "ふろしk": "ふろしき", "tenuguyi": "", "tenukui": "手ぬぐい", "白皿": "", "箸": "", "パソコン": "", "abc": "", "%": "",
+	} {
+		if got := correct(in, list); got != want {
+			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
 	}
 }

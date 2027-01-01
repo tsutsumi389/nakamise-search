@@ -32,6 +32,21 @@ func (q *Queries) AddPurchase(ctx context.Context, arg AddPurchaseParams) error 
 	return err
 }
 
+const addWords = `-- name: AddWords :exec
+INSERT INTO words (product_id, word, reading) SELECT $1, unnest($2::text[]), unnest($3::text[])
+`
+
+type AddWordsParams struct {
+	ProductID string
+	Words     []string
+	Readings  []string
+}
+
+func (q *Queries) AddWords(ctx context.Context, arg AddWordsParams) error {
+	_, err := q.db.Exec(ctx, addWords, arg.ProductID, arg.Words, arg.Readings)
+	return err
+}
+
 const countByCategory = `-- name: CountByCategory :many
 SELECT p.category_id, count(*) AS products
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
@@ -99,12 +114,76 @@ func (q *Queries) CountByCategory(ctx context.Context, arg CountByCategoryParams
 	return items, nil
 }
 
+const countMatches = `-- name: CountMatches :one
+SELECT count(*) FROM (
+    SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+    WHERE p.published AND p.min_price_yen > 0 AND ($1::text = '' OR p.shop_id = $1)
+        AND ($2::text = '' OR p.tokens @@ $2::text::tsquery)
+        AND (NOT $3::boolean OR NOT EXISTS (
+            SELECT FROM generate_subscripts($4::text[], 1) AS i
+            WHERE length(($4::text[])[i]) > 2 AND strpos(p.name_text, ($4::text[])[i]) = 0
+                AND NOT p.name_tokens @@ ($5::text[]::tsquery[])[i] AND strpos(p.full_text, ($4::text[])[i]) = 0
+                AND NOT (($6::text[])[i] <> '' AND p.tokens @@ ($6::text[]::tsquery[])[i])))
+    LIMIT $7
+) AS matches
+`
+
+type CountMatchesParams struct {
+	ShopID      string
+	Query       string
+	HasLongTerm bool
+	Terms       []string
+	Names       []string
+	Others      []string
+	MaxRows     int32
+}
+
+// 言葉に合う商品の数。絞り込みは見ない。max_rows まで数えたら止める。言葉の条件は SearchProducts と揃える。
+func (q *Queries) CountMatches(ctx context.Context, arg CountMatchesParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countMatches,
+		arg.ShopID,
+		arg.Query,
+		arg.HasLongTerm,
+		arg.Terms,
+		arg.Names,
+		arg.Others,
+		arg.MaxRows,
+	)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteOldPurchases = `-- name: DeleteOldPurchases :exec
 DELETE FROM purchases WHERE bought_at < $1
 `
 
 func (q *Queries) DeleteOldPurchases(ctx context.Context, boughtAt time.Time) error {
 	_, err := q.db.Exec(ctx, deleteOldPurchases, boughtAt)
+	return err
+}
+
+const deleteWords = `-- name: DeleteWords :exec
+DELETE FROM words WHERE product_id = $1
+`
+
+func (q *Queries) DeleteWords(ctx context.Context, productID string) error {
+	_, err := q.db.Exec(ctx, deleteWords, productID)
+	return err
+}
+
+const fillOptionNames = `-- name: FillOptionNames :exec
+UPDATE products SET option_names = $2::text[] WHERE id = $1 AND option_names IS NULL
+`
+
+type FillOptionNamesParams struct {
+	ID          string
+	OptionNames []string
+}
+
+// 選択肢を受け取る前からある商品だけを埋める。後から届いた新しい内容は、上書きしない。
+func (q *Queries) FillOptionNames(ctx context.Context, arg FillOptionNamesParams) error {
+	_, err := q.db.Exec(ctx, fillOptionNames, arg.ID, arg.OptionNames)
 	return err
 }
 
@@ -323,14 +402,14 @@ func (q *Queries) ListProductsByIDs(ctx context.Context, productIds []string) ([
 	return items, nil
 }
 
-const listProductsWithoutSkuNames = `-- name: ListProductsWithoutSkuNames :many
+const listProductsWithoutNames = `-- name: ListProductsWithoutNames :many
 SELECT p.id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
-WHERE p.published AND EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL) ORDER BY p.id
+WHERE p.published AND (p.option_names IS NULL OR EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL)) ORDER BY p.id
 `
 
 // catalog が返すのは、公開中で、店舗が営業中の商品だけ。
-func (q *Queries) ListProductsWithoutSkuNames(ctx context.Context) ([]string, error) {
-	rows, err := q.db.Query(ctx, listProductsWithoutSkuNames)
+func (q *Queries) ListProductsWithoutNames(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listProductsWithoutNames)
 	if err != nil {
 		return nil, err
 	}
@@ -544,6 +623,45 @@ func (q *Queries) ListSkuNames(ctx context.Context, productID string) ([]string,
 	return items, nil
 }
 
+const listWords = `-- name: ListWords :many
+SELECT w.word, w.reading, count(*) AS products
+FROM words w JOIN products p ON p.id = w.product_id JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND p.min_price_yen > 0 AND ($1::text = '' OR p.shop_id = $1) AND length(w.reading) >= $2::int
+GROUP BY w.word, w.reading ORDER BY w.word, w.reading
+`
+
+type ListWordsParams struct {
+	ShopID    string
+	MinLength int32
+}
+
+type ListWordsRow struct {
+	Word     string
+	Reading  string
+	Products int64
+}
+
+// 公開中の商品に出てくる言葉と、それがある商品の数。短すぎる言葉は返さない。
+func (q *Queries) ListWords(ctx context.Context, arg ListWordsParams) ([]ListWordsRow, error) {
+	rows, err := q.db.Query(ctx, listWords, arg.ShopID, arg.MinLength)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListWordsRow
+	for rows.Next() {
+		var i ListWordsRow
+		if err := rows.Scan(&i.Word, &i.Reading, &i.Products); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockIndex = `-- name: LockIndex :exec
 SELECT pg_advisory_xact_lock(hashtextextended('search.index', 0))
 `
@@ -555,7 +673,7 @@ func (q *Queries) LockIndex(ctx context.Context) error {
 }
 
 const lockProduct = `-- name: LockProduct :one
-SELECT id, shop_id, name, description, category_id FROM products WHERE id = $1 FOR UPDATE
+SELECT id, shop_id, name, description, category_id, coalesce(option_names, '{}')::text[] AS option_names FROM products WHERE id = $1 FOR UPDATE
 `
 
 type LockProductRow struct {
@@ -564,6 +682,7 @@ type LockProductRow struct {
 	Name        string
 	Description string
 	CategoryID  string
+	OptionNames []string
 }
 
 func (q *Queries) LockProduct(ctx context.Context, id string) (LockProductRow, error) {
@@ -575,6 +694,7 @@ func (q *Queries) LockProduct(ctx context.Context, id string) (LockProductRow, e
 		&i.Name,
 		&i.Description,
 		&i.CategoryID,
+		&i.OptionNames,
 	)
 	return i, err
 }
@@ -593,10 +713,11 @@ func (q *Queries) RefreshPopularity(ctx context.Context, since time.Time) error 
 }
 
 const saveProduct = `-- name: SaveProduct :execrows
-INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen, option_names)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[])
 ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = excluded.published, name = excluded.name, description = excluded.description,
-    category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen
+    category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen,
+    option_names = excluded.option_names
 WHERE products.revision < excluded.revision
 `
 
@@ -611,6 +732,7 @@ type SaveProductParams struct {
 	ImageUrl    string
 	MinPriceYen int64
 	MaxPriceYen int64
+	OptionNames []string
 }
 
 func (q *Queries) SaveProduct(ctx context.Context, arg SaveProductParams) (int64, error) {
@@ -625,6 +747,7 @@ func (q *Queries) SaveProduct(ctx context.Context, arg SaveProductParams) (int64
 		arg.ImageUrl,
 		arg.MinPriceYen,
 		arg.MaxPriceYen,
+		arg.OptionNames,
 	)
 	if err != nil {
 		return 0, err

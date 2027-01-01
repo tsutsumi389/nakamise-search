@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	catalogv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/catalog/v1"
@@ -64,7 +65,7 @@ func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalo
 	c := e.GetContent()
 	p := store.SaveProductParams{
 		ID: e.GetProductId(), ShopID: shopID, Revision: e.GetRevision(), Published: e.GetStatus() == catalogv1.ProductStatus_PRODUCT_STATUS_PUBLISHED,
-		Name: c.GetName(), Description: c.GetDescription(), CategoryID: c.GetCategoryId(),
+		Name: c.GetName(), Description: c.GetDescription(), CategoryID: c.GetCategoryId(), OptionNames: optionNames(c.GetOptions()),
 	}
 	if urls := c.GetImageUrls(); len(urls) > 0 {
 		p.ImageUrl = urls[0]
@@ -91,6 +92,18 @@ func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalo
 	return index(ctx, q, p.ID)
 }
 
+// optionNames は、選択肢の名前と、選ぶものの名前を返す。店舗の案内の文は、探す対象にしない。
+func optionNames(options []*catalogv1.ProductOption) []string {
+	res := []string{}
+	for _, o := range options {
+		res = append(res, o.GetName())
+		for _, c := range o.GetChoices() {
+			res = append(res, c.GetName())
+		}
+	}
+	return res
+}
+
 func rename(ctx context.Context, q *store.Queries, shopID, name string, revision int64) error {
 	if err := q.LockIndex(ctx); err != nil {
 		return err
@@ -106,7 +119,7 @@ func rename(ctx context.Context, q *store.Queries, shopID, name string, revision
 	return index(ctx, q, ids...)
 }
 
-// index は、商品、種類、店舗、カテゴリの名前から、探すための文を作り直す。先に LockIndex で占有しておく。
+// index は、商品、種類、選択肢、店舗、カテゴリの名前から、探すための文を作り直す。先に LockIndex で占有しておく。
 func index(ctx context.Context, q *store.Queries, productIDs ...string) error {
 	rows, err := q.ListCategories(ctx)
 	if err != nil {
@@ -126,9 +139,17 @@ func index(ctx context.Context, q *store.Queries, productIDs ...string) error {
 		if err != nil {
 			return err
 		}
-		d := document{name: p.Name, description: p.Description, labels: append(skus, shop)}
+		d := document{name: p.Name, description: p.Description, labels: slices.Concat(skus, p.OptionNames, []string{shop})}
+		var categoryNames []string
 		for _, c := range categories.path(p.CategoryID) {
-			d.labels = append(d.labels, c.Name)
+			categoryNames = append(categoryNames, c.Name)
+		}
+		d.labels = append(d.labels, categoryNames...)
+		if err := q.DeleteWords(ctx, id); err != nil {
+			return err
+		}
+		if err := q.AddWords(ctx, vocabulary(id, slices.Concat([]string{p.Name}, p.OptionNames, categoryNames))); err != nil {
+			return err
 		}
 		full, names := d.full(), d.nameTokens()
 		if err := q.SetText(ctx, store.SetTextParams{

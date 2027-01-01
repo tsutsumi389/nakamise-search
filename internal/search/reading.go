@@ -22,6 +22,8 @@ type dictionary struct {
 	*tokenizer.Tokenizer
 	// synonyms は、揃えた言葉か、その読みから、言い換えを引く。
 	synonyms map[string][]string
+	// known は、言い換えの辞書に出てくる、すべての言葉。
+	known map[string]bool
 }
 
 // Load は、辞書を読み込んでおく。1秒近くかかるので、最初の検索を待たせないように起動のときに呼ぶ。
@@ -33,9 +35,14 @@ var words = sync.OnceValue(func() *dictionary {
 	if err != nil {
 		panic(err) // 埋め込んだ辞書が壊れているときだけ起きる
 	}
-	d := &dictionary{Tokenizer: t}
+	d := &dictionary{Tokenizer: t, known: map[string]bool{}}
 	if d.synonyms, err = d.parseSynonyms(synonymsFile); err != nil {
 		panic(err) // synonyms.txt の書き方が違うときだけ起きる。テストで確かめている
+	}
+	for _, list := range d.synonyms {
+		for _, w := range list {
+			d.known[normalize(w)] = true
+		}
 	}
 	return d
 })
@@ -85,6 +92,9 @@ func formsOf(word string) []form {
 			// かなだけなら、「おちょこ」の「お」のように、外すと別の言葉になることがある。
 			res = append(res, form{text: rest, readingOnly: !hasKanji(rest)})
 		}
+	}
+	if kana, ok := kanaOf(word); ok {
+		res = append(res, form{text: kana, readingOnly: true})
 	}
 	for _, f := range slices.Clone(res) {
 		if f.readingOnly {
