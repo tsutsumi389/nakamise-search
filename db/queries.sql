@@ -22,10 +22,11 @@ ON CONFLICT (id) DO UPDATE SET name = excluded.name, parent_id = excluded.parent
 WHERE categories.name <> excluded.name OR categories.parent_id <> excluded.parent_id;
 
 -- name: SaveProduct :execrows
-INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen, option_names)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, sqlc.arg(option_names)::text[])
 ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = excluded.published, name = excluded.name, description = excluded.description,
-    category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen
+    category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen,
+    option_names = excluded.option_names
 WHERE products.revision < excluded.revision;
 
 -- name: SaveSku :exec
@@ -39,13 +40,17 @@ UPDATE skus SET name = sqlc.arg(name)::text WHERE id = $1 AND name IS NULL;
 -- name: ListSkuNames :many
 SELECT name::text FROM skus WHERE product_id = $1 AND active AND name <> '' ORDER BY id;
 
+-- 選択肢を受け取る前からある商品だけを埋める。後から届いた新しい内容は、上書きしない。
+-- name: FillOptionNames :exec
+UPDATE products SET option_names = sqlc.arg(option_names)::text[] WHERE id = $1 AND option_names IS NULL;
+
 -- catalog が返すのは、公開中で、店舗が営業中の商品だけ。
--- name: ListProductsWithoutSkuNames :many
+-- name: ListProductsWithoutNames :many
 SELECT p.id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
-WHERE p.published AND EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL) ORDER BY p.id;
+WHERE p.published AND (p.option_names IS NULL OR EXISTS (SELECT FROM skus k WHERE k.product_id = p.id AND k.active AND k.name IS NULL)) ORDER BY p.id;
 
 -- name: LockProduct :one
-SELECT id, shop_id, name, description, category_id FROM products WHERE id = $1 FOR UPDATE;
+SELECT id, shop_id, name, description, category_id, coalesce(option_names, '{}')::text[] AS option_names FROM products WHERE id = $1 FOR UPDATE;
 
 -- name: ListShopProducts :many
 SELECT id FROM products WHERE shop_id = $1 ORDER BY id;
@@ -59,6 +64,19 @@ SELECT id FROM products WHERE text_version < sqlc.arg(version) ORDER BY id LIMIT
 -- name: SetText :exec
 UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector(sqlc.arg(tokens)::text[]),
     name_tokens = array_to_tsvector(sqlc.arg(name_tokens)::text[]), text_version = $4 WHERE id = $1;
+
+-- name: DeleteWords :exec
+DELETE FROM words WHERE product_id = $1;
+
+-- name: AddWords :exec
+INSERT INTO words (product_id, word, reading) SELECT $1, unnest(sqlc.arg(words)::text[]), unnest(sqlc.arg(readings)::text[]);
+
+-- 公開中の商品に出てくる言葉と、それがある商品の数。短すぎる言葉は返さない。
+-- name: ListWords :many
+SELECT w.word, w.reading, count(*) AS products
+FROM words w JOIN products p ON p.id = w.product_id JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND p.min_price_yen > 0 AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id)) AND length(w.reading) >= sqlc.arg(min_length)::int
+GROUP BY w.word, w.reading ORDER BY w.word, w.reading;
 
 -- name: SetStock :exec
 INSERT INTO stocks (sku_id, available, revision) VALUES ($1, $2, $3)
@@ -157,6 +175,20 @@ WHERE p.published AND p.min_price_yen > 0
     AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
     AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
 GROUP BY p.category_id ORDER BY p.category_id;
+
+-- 言葉に合う商品の数。絞り込みは見ない。max_rows まで数えたら止める。言葉の条件は SearchProducts と揃える。
+-- name: CountMatches :one
+SELECT count(*) FROM (
+    SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+    WHERE p.published AND p.min_price_yen > 0 AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
+        AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
+        AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
+            SELECT FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i
+            WHERE length((sqlc.arg(terms)::text[])[i]) > 2 AND strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) = 0
+                AND NOT p.name_tokens @@ (sqlc.arg(names)::text[]::tsquery[])[i] AND strpos(p.full_text, (sqlc.arg(terms)::text[])[i]) = 0
+                AND NOT ((sqlc.arg(others)::text[])[i] <> '' AND p.tokens @@ (sqlc.arg(others)::text[]::tsquery[])[i])))
+    LIMIT sqlc.arg(max_rows)
+) AS matches;
 
 -- 在庫のある商品を先に、一緒に買われた回数の多い順に返し、足りなければ同じカテゴリの人気の順で補う。
 -- name: ListRelatedProducts :many

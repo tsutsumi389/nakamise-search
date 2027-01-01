@@ -258,6 +258,67 @@ func TestSearchByReadingAndSynonym(t *testing.T) {
 	testkit.Eventually(t, "種類の名前の補い", func() bool { return red() == 1 })
 }
 
+// 選択肢、続けて書いた言葉、打ち間違い、ローマ字でも見つける。
+func TestSearchForgiving(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "うつわ まるよし"})
+	add := func(name, description, sku string, options ...*catalogv1.ProductOption) *catalogv1.ProductChanged {
+		p := product(name, "", 1, 1000, func(p *catalogv1.ProductChanged) {
+			p.Content.Description, p.Content.Options, p.Skus[0].Name = description, options, sku
+		})
+		e.publish("a", p)
+		return p
+	}
+	const bowl, plate, tenugui, konpeito = "波もようの茶碗", "花の丸皿", "輪つなぎの手ぬぐい", "四色の金平糖"
+	wrap := &catalogv1.ProductOption{Name: "包装", Choices: []*catalogv1.OptionChoice{{Name: "桐箱"}}, Note: "案内の文"}
+	first := add(bowl, "電子レンジで温められます。", "白", &catalogv1.ProductOption{Name: "名入れ"}, wrap)
+	add(plate, "平らな皿です。", "藍")
+	add(tenugui, "綿100%。", "赤", &catalogv1.ProductOption{Name: "名入れ"})
+	add(konpeito, "砂糖の菓子です。", "60g")
+	e.settle()
+
+	for query, want := range map[string][]string{
+		"名入れ": {tenugui, bowl}, "なまえ": nil, "桐箱": {bowl}, "茶碗 名入れ": {bowl}, "名入れできる茶碗": {bowl}, "案内の文": nil,
+		"藍の皿": {plate}, "白い茶碗": {bowl}, "電子レンジで使える茶碗": {bowl}, "電子レンジ対応": {bowl}, "うつわまるよし": {konpeito, tenugui, plate, bowl},
+		"tenugui": {tenugui}, "CHAWAN": {bowl},
+	} {
+		e.want(query, &searchv1.SearchProductsRequest{Query: query}, want...)
+	}
+
+	for _, c := range []struct {
+		query, suggested string
+		similar          []string
+	}{
+		{"てぬくい", "手ぬぐい", []string{tenugui}},
+		{"赤のてぬくい", "赤 手ぬぐい", []string{tenugui}},
+		{"茶碗 てぬぐい", "", []string{bowl, tenugui}}, // どちらもあるが、両方に合う商品はない
+		{"青い茶碗", "", []string{bowl}},
+		{"母の日", "", nil},
+		{"パソコン", "", nil},
+	} {
+		r := e.search(&searchv1.SearchProductsRequest{Query: c.query})
+		if r.GetTotal() != 0 || r.GetSuggestedQuery() != c.suggested || !slices.Equal(names(r.GetSimilarProducts()), c.similar) {
+			t.Errorf("%s: got %v", c.query, r)
+		}
+	}
+	// 絞り込みで0件になったときは、言葉を直さない。代わりの商品でも、絞り込みは守る。
+	if r := e.search(&searchv1.SearchProductsRequest{Query: "手ぬぐい", MinPriceYen: 5000}); r.GetTotal() != 0 || r.GetSuggestedQuery() != "" || len(r.GetSimilarProducts()) != 0 {
+		t.Errorf("got %v", r)
+	}
+	if r := e.search(&searchv1.SearchProductsRequest{Query: "てぬくい", MinPriceYen: 5000}); r.GetSuggestedQuery() != "手ぬぐい" || len(r.GetSimilarProducts()) != 0 {
+		t.Errorf("got %v", r)
+	}
+
+	// 選択肢を持つ前の版から上げても、探せるようになる。
+	if _, err := e.app.DB.Exec(t.Context(), `UPDATE products SET option_names = NULL, text_version = 0 WHERE id = $1`, first.GetProductId()); err != nil {
+		t.Fatal(err)
+	}
+	box := func() int64 { return e.search(&searchv1.SearchProductsRequest{Query: "桐箱"}).GetTotal() }
+	testkit.Eventually(t, "選択肢のない商品", func() bool { return box() == 0 })
+	e.catalog.products.Store(first.GetProductId(), &catalogv1.PublicProduct{Id: first.GetProductId(), Content: first.GetContent(), Skus: first.GetSkus()})
+	testkit.Eventually(t, "選択肢の補い", func() bool { return box() == 1 })
+}
+
 func TestPopularRatedAndRelated(t *testing.T) {
 	e := start(t)
 	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "店"})

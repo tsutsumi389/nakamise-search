@@ -27,6 +27,10 @@ const (
 	// おすすめと並べ方のもとにする商品と、まとめて取る商品の数。
 	maxSeeds = 20
 	maxBatch = 100
+	// 続けて書いた言葉のままで見つかる商品がこれより少なければ、分けて探す。
+	fewMatches = 8
+	// 見つからなかったときに、代わりに見せる商品の数。
+	maxSimilar = 8
 )
 
 var sorts = map[searchv1.SortOrder]string{
@@ -96,29 +100,48 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	}
 	var rows []store.SearchProductsRow
 	var counts []store.CountByCategoryRow
+	res := &searchv1.SearchProductsResponse{}
 	tx := searchTx
 	if c.query != "" {
 		tx = wordTx
 	}
 	err := pgx.BeginTxFunc(ctx, h.DB, tx, func(tx pgx.Tx) (err error) {
 		q := store.New(tx)
-		rows, err = q.SearchProducts(ctx, store.SearchProductsParams{
-			Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ProductNames: c.productNames, ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
+		terms := termsOf(m.GetQuery())
+		// 絞り込みを変えるたびに探し方が変わらないよう、分けるかどうかは、絞り込む前の数で決める。
+		if parts := splitTerms(terms); parts != nil {
+			n, err := countMatches(ctx, q, c, m.GetShopId(), fewMatches)
+			if err != nil {
+				return err
+			}
+			if n < fewMatches {
+				c, terms = conditionFor(parts), parts
+			}
+		}
+		params := c.search(store.SearchProductsParams{
+			ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
 			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip), LikedIds: liked,
 		})
-		if err != nil {
+		if rows, err = q.SearchProducts(ctx, params); err != nil {
 			return err
 		}
-		counts, err = q.CountByCategory(ctx, store.CountByCategoryParams{
+		if counts, err = q.CountByCategory(ctx, store.CountByCategoryParams{
 			Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
 			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(),
-		})
-		return err
+		}); err != nil {
+			return err
+		}
+		if len(rows) > 0 || len(counts) > 0 || skip > 0 || c.query == "" {
+			return nil
+		}
+		if n, err := countMatches(ctx, q, c, m.GetShopId(), 1); err != nil || n > 0 {
+			return err // 絞り込みを外せば見つかる
+		}
+		return suggest(ctx, q, res, terms, params)
 	})
 	if err != nil {
 		return nil, err
 	}
-	res := &searchv1.SearchProductsResponse{}
 	if len(rows) > size {
 		rows = rows[:size]
 		if skip+size <= maxSkip {

@@ -11,7 +11,7 @@ import (
 const (
 	maxTerms = 8
 	// textVersion は、文と tokens の作り方の番号。作り方を変えたら増やす。古い番号の商品は、起動した後に作り直す。
-	textVersion = 1
+	textVersion = 2
 )
 
 // fold は、全角と半角、大文字と小文字の違いをなくす。
@@ -32,10 +32,18 @@ func normalize(s string) string { return strings.Join(strings.Fields(hiragana(fo
 
 // termsOf は、入力を空白で区切った言葉にする。読みを調べられるように、カタカナは残す。
 func termsOf(query string) []string {
-	terms := strings.Fields(fold(query))
-	slices.SortFunc(terms, func(a, b string) int { return strings.Compare(hiragana(a), hiragana(b)) })
-	terms = slices.CompactFunc(terms, func(a, b string) bool { return hiragana(a) == hiragana(b) })
-	return terms[:min(len(terms), maxTerms)]
+	return compactTerms(strings.Fields(fold(query)))
+}
+
+// compactTerms は、同じ言葉を1つにまとめる。入れた順は変えない。
+func compactTerms(terms []string) []string {
+	res := []string{}
+	for _, t := range terms {
+		if len(res) < maxTerms && !slices.ContainsFunc(res, func(r string) bool { return hiragana(r) == hiragana(t) }) {
+			res = append(res, t)
+		}
+	}
+	return res
 }
 
 // gramsOf は、含まれる1文字と2文字の組を返す。日本語は単語の区切りがないので、この組を索引にする。
@@ -65,12 +73,20 @@ const (
 // document は、1つの商品の、探す対象になる文。
 type document struct {
 	name        string
-	labels      []string // 種類、店舗、カテゴリの名前
+	labels      []string // 種類、選択肢、店舗、カテゴリの名前
 	description string
 }
 
 func (d document) full() string {
-	return normalize(strings.Join(append([]string{d.name, d.description}, d.labels...), " "))
+	names := append([]string{d.name}, d.labels...)
+	all := append(slices.Clone(names), d.description)
+	for _, s := range names {
+		// 「うつわ まるよし」を、空白を入れずに探しても見つかるようにする。
+		if words := strings.Fields(s); len(words) > 1 {
+			all = append(all, strings.Join(words, ""))
+		}
+	}
+	return normalize(strings.Join(all, " "))
 }
 
 // nameTokens は、名前だけから作る印を返す。読みも名前だけから作る。説明まで含めると、同じ読みの関係ない言葉が増える。
@@ -105,10 +121,12 @@ type condition struct {
 	productNames []string // 商品名だけにある、読みと言い換えの式
 }
 
-func conditionOf(query string) condition {
+func conditionOf(query string) condition { return conditionFor(termsOf(query)) }
+
+func conditionFor(terms []string) condition {
 	c := condition{terms: []string{}, names: []string{}, others: []string{}, productNames: []string{}}
 	var all []string
-	for _, word := range termsOf(query) {
+	for _, word := range terms {
 		term := hiragana(word)
 		names, others, productNames := alternativesOf(word)
 		c.hasLongTerm = c.hasLongTerm || len([]rune(term)) > 2

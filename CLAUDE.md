@@ -17,7 +17,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 
 ## コードの場所
 
-- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`synonyms.txt`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
+- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`romaji.go`、`synonyms.txt`）、言葉の区切り方と打ち間違いの直し方（`words.go`）、見つからないときの代わり（`suggest.go`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
 - `internal/store`: sqlc が作るDBの読み書き。
 - `cmd/server/main.go`: 組み立て。
 
@@ -29,7 +29,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 - 呼び出し元に見せるエラーは `connect.NewError` で返します。それ以外のエラーは、共通部品がログに残し、中身を隠して返します。
 - 起動、認証、イベント、他のサービスの呼び出しは [nakamise-service-kit](https://github.com/tsutsumi389/nakamise-service-kit) を使い、ここで作り直しません。
 - コメント、エラーの文、コミットの文は日本語で書きます。
-- `SearchProducts` と `CountByCategory` の絞り込みの条件は、必ず揃えます。
+- `SearchProducts` と `CountByCategory` の絞り込みの条件と、それに `CountMatches` を加えた3つの言葉の条件は、必ず揃えます。
 - 揃え方、読みの印、辞書の版を変えたら、`text.go` の `textVersion` を増やします。保存している文は、起動した後に作り直されます。`synonyms.txt` は探すときだけ使うので、増やさなくて構いません。
 
 ## 他のリポジトリと合わせる変更
