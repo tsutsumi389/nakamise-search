@@ -136,3 +136,13 @@ func TestCorrect(t *testing.T) {
 		}
 	}
 }
+
+func TestTypingOf(t *testing.T) {
+	for in, want := range map[string]string{
+		"てぬg": "てぬ", "テヌ": "てぬ", "tenu": "てぬ", "tenug": "てぬ", "ten": "て", "senb": "せ", "te": "て", "t": "", "茶碗": "ちゃわん", "名": "", "blue": "", "%": "",
+	} {
+		if got := typingOf(in).reading; got != want {
+			t.Errorf("%s: got %q, want %q", in, got, want)
+		}
+	}
+}
