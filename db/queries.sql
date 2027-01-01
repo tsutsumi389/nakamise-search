@@ -250,3 +250,18 @@ SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url,
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id = ANY(sqlc.arg(product_ids)::uuid[])
 ORDER BY array_position(sqlc.arg(product_ids)::uuid[], p.id);
+
+-- 読みか文字が、入力の途中の文字で始まる言葉。よく売れている商品にある言葉ほど先に返す。
+-- name: ListWordsByPrefix :many
+SELECT w.word FROM words w JOIN products p ON p.id = w.product_id JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND p.min_price_yen > 0
+    AND (w.word LIKE sqlc.arg(word_pattern)::text OR sqlc.arg(reading_pattern)::text <> '' AND w.reading LIKE sqlc.arg(reading_pattern)::text)
+GROUP BY w.word ORDER BY sum(p.popularity) DESC, count(*) DESC, length(w.word), w.word LIMIT sqlc.arg(max_rows);
+
+-- いま見せられる商品がある店舗。
+-- name: ListOpenShops :many
+SELECT s.shop_id, s.name FROM shops s WHERE s.active AND EXISTS (SELECT FROM products p WHERE p.shop_id = s.shop_id AND p.published AND p.min_price_yen > 0) ORDER BY s.shop_id;
+
+-- いま見せられる商品があるカテゴリ。上のカテゴリは含めない。
+-- name: ListOpenCategories :many
+SELECT DISTINCT p.category_id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.published AND p.min_price_yen > 0 AND p.category_id <> '';

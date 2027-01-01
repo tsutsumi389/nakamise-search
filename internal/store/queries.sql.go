@@ -290,6 +290,61 @@ func (q *Queries) ListOldTextProducts(ctx context.Context, arg ListOldTextProduc
 	return items, nil
 }
 
+const listOpenCategories = `-- name: ListOpenCategories :many
+SELECT DISTINCT p.category_id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.published AND p.min_price_yen > 0 AND p.category_id <> ''
+`
+
+// いま見せられる商品があるカテゴリ。上のカテゴリは含めない。
+func (q *Queries) ListOpenCategories(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listOpenCategories)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var category_id string
+		if err := rows.Scan(&category_id); err != nil {
+			return nil, err
+		}
+		items = append(items, category_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenShops = `-- name: ListOpenShops :many
+SELECT s.shop_id, s.name FROM shops s WHERE s.active AND EXISTS (SELECT FROM products p WHERE p.shop_id = s.shop_id AND p.published AND p.min_price_yen > 0) ORDER BY s.shop_id
+`
+
+type ListOpenShopsRow struct {
+	ShopID string
+	Name   string
+}
+
+// いま見せられる商品がある店舗。
+func (q *Queries) ListOpenShops(ctx context.Context) ([]ListOpenShopsRow, error) {
+	rows, err := q.db.Query(ctx, listOpenShops)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListOpenShopsRow
+	for rows.Next() {
+		var i ListOpenShopsRow
+		if err := rows.Scan(&i.ShopID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPopularProducts = `-- name: ListPopularProducts :many
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
@@ -655,6 +710,40 @@ func (q *Queries) ListWords(ctx context.Context, arg ListWordsParams) ([]ListWor
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWordsByPrefix = `-- name: ListWordsByPrefix :many
+SELECT w.word FROM words w JOIN products p ON p.id = w.product_id JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND p.min_price_yen > 0
+    AND (w.word LIKE $1::text OR $2::text <> '' AND w.reading LIKE $2::text)
+GROUP BY w.word ORDER BY sum(p.popularity) DESC, count(*) DESC, length(w.word), w.word LIMIT $3
+`
+
+type ListWordsByPrefixParams struct {
+	WordPattern    string
+	ReadingPattern string
+	MaxRows        int32
+}
+
+// 読みか文字が、入力の途中の文字で始まる言葉。よく売れている商品にある言葉ほど先に返す。
+func (q *Queries) ListWordsByPrefix(ctx context.Context, arg ListWordsByPrefixParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listWordsByPrefix, arg.WordPattern, arg.ReadingPattern, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var word string
+		if err := rows.Scan(&word); err != nil {
+			return nil, err
+		}
+		items = append(items, word)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

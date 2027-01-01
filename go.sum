@@ -78,8 +78,8 @@ github.com/stretchr/testify v1.3.0/go.mod h1:M5WIy9Dh21IEIfnGCwXGc5bZfKNJtfHm1UV
 github.com/stretchr/testify v1.7.0/go.mod h1:6Fq8oRcR53rry900zMqJjRRixrwX3KX962/h/Wwjteg=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
-github.com/tsutsumi389/nakamise-contracts v0.0.0-20270101021857-fd1dfb91a0fd h1:oUfPP2D0I31BaS51cS0QlHSpyVhLQRHpEs7/fB0SxEY=
-github.com/tsutsumi389/nakamise-contracts v0.0.0-20270101021857-fd1dfb91a0fd/go.mod h1:DqSqmUrIGIYY9atW7jg4fXw0zNe2ByqKs2dm97xfD7w=
+github.com/tsutsumi389/nakamise-contracts v0.0.0-20270101025015-b7c869f3b5e2 h1:WNGx20kVHOFuteJh2HRy2yVFn41gIt91lgco5Y+k7H4=
+github.com/tsutsumi389/nakamise-contracts v0.0.0-20270101025015-b7c869f3b5e2/go.mod h1:DqSqmUrIGIYY9atW7jg4fXw0zNe2ByqKs2dm97xfD7w=
 github.com/tsutsumi389/nakamise-service-kit v0.0.0-20261230071810-10acf7ca96f3 h1:Vyay6YYzbw/bNjRs8w8EBO/4Pk+1Fpbf6yMNhOmj4H8=
 github.com/tsutsumi389/nakamise-service-kit v0.0.0-20261230071810-10acf7ca96f3/go.mod h1:WZMlqSNQFMC6PWR20DBiNzuou1N7cs06bTUUPqN/X4w=
 go.opentelemetry.io/auto/sdk v1.2.2 h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9AEE=

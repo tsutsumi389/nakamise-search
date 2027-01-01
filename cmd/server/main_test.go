@@ -319,6 +319,58 @@ func TestSearchForgiving(t *testing.T) {
 	testkit.Eventually(t, "選択肢の補い", func() bool { return box() == 1 })
 }
 
+// 入力の途中の文字から、言葉、カテゴリ、店舗、商品の候補を返す。
+func TestSuggest(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "布もの 花川"})
+	e.publish("b", &sellerv1.ShopApproved{Revision: 1, Name: "花と器"})
+	e.publish("c", &sellerv1.ShopApproved{Revision: 1, Name: "花のない店"})
+	const towel, bowl, yokan, hidden = "輪つなぎの手ぬぐい", "花柄の茶碗", "栗羊羹", "手織りの布"
+	add := func(shop, name, category, sku string, change func(*catalogv1.ProductChanged)) *catalogv1.ProductChanged {
+		p := product(name, category, 1, 1000, func(p *catalogv1.ProductChanged) { p.Skus[0].Name = sku; change(p) })
+		e.publish(shop, p)
+		return p
+	}
+	add("a", towel, "", "赤", same)
+	add("b", bowl, tableware, "白", same)
+	add("b", yokan, sweets, "1本", same)
+	add("a", hidden, "", "白", func(p *catalogv1.ProductChanged) { p.Status = catalogv1.ProductStatus_PRODUCT_STATUS_DRAFT })
+	e.settle()
+	suggest := func(query string) *searchv1.SuggestSearchResponse {
+		t.Helper()
+		r, err := e.c.SuggestSearch(t.Context(), connect.NewRequest(&searchv1.SuggestSearchRequest{Query: query}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Msg
+	}
+	testkit.Eventually(t, "カテゴリの写し", func() bool { return len(suggest("わが").GetCategories()) == 1 })
+
+	for query, want := range map[string][]string{
+		"てぬ": {"手ぬぐい"}, "てぬg": {"手ぬぐい"}, "tenu": {"手ぬぐい"}, "手": {"手ぬぐい"}, "赤　てぬ": {"赤 手ぬぐい"}, "白 てぬ": nil, "ており": nil, "%": nil, "": nil,
+	} {
+		if got := suggest(query).GetQueries(); !slices.Equal(got, want) {
+			t.Errorf("%s: got %v, want %v", query, got, want)
+		}
+	}
+	if r := suggest("てぬ"); !slices.Equal(names(r.GetProducts()), []string{towel}) || len(r.GetShops()) != 0 {
+		t.Errorf("got %v", r)
+	}
+	// 名前の途中の言葉でも見つける。商品のない店舗は出さない。途中の空白の有無は問わない。
+	if r := suggest("はな"); len(r.GetShops()) != 2 || r.GetShops()[0].GetShopId() != "a" || r.GetShops()[1].GetShopId() != "b" {
+		t.Errorf("got %v", r)
+	}
+	if r := suggest("布ものはな"); len(r.GetShops()) != 1 || r.GetShops()[0].GetName() != "布もの 花川" {
+		t.Errorf("got %v", r)
+	}
+	if r := suggest("食"); len(r.GetCategories()) != 1 || r.GetCategories()[0].GetCategoryId() != tableware {
+		t.Errorf("got %v", r)
+	}
+	if r := suggest("湯の"); len(r.GetCategories()) != 0 { // 商品のないカテゴリ
+		t.Errorf("got %v", r)
+	}
+}
+
 func TestPopularRatedAndRelated(t *testing.T) {
 	e := start(t)
 	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "店"})
