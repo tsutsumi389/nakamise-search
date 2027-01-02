@@ -111,28 +111,30 @@ func (d document) nameTokens() []string {
 	return slices.Compact(res)
 }
 
-// condition は、入れた言葉を、問い合わせに渡す形にしたもの。names、others、productNames は、terms と同じ順番に並び、なければ空。
+// condition は、入れた言葉を、問い合わせに渡す形にしたもの。alternatives と productNames は、terms と同じ順番に並び、なければ空。
 type condition struct {
 	query        string   // 索引を引く式。言葉がなければ空
 	hasLongTerm  bool     // 索引だけでは決まらない、3文字以上の言葉があるか
 	terms        []string // 入れた言葉そのもの
-	names        []string // 名前にある、読みと言い換えの式
-	others       []string // 説明も含めて探す、言い換えの式
+	alternatives []string // 3文字以上の言葉の、読みと言い換えの式
 	productNames []string // 商品名だけにある、読みと言い換えの式
 }
 
 func conditionOf(query string) condition { return conditionFor(termsOf(query)) }
 
 func conditionFor(terms []string) condition {
-	c := condition{terms: []string{}, names: []string{}, others: []string{}, productNames: []string{}}
+	c := condition{terms: []string{}, alternatives: []string{}, productNames: []string{}}
 	var all []string
 	for _, word := range terms {
 		term := hiragana(word)
 		names, others, productNames := alternativesOf(word)
-		c.hasLongTerm = c.hasLongTerm || len([]rune(term)) > 2
+		alternatives := ""
+		if len([]rune(term)) > 2 {
+			c.hasLongTerm = true
+			alternatives = strings.Join(slices.Concat(names, others), " | ")
+		}
 		c.terms = append(c.terms, term)
-		c.names = append(c.names, strings.Join(names, " | "))
-		c.others = append(c.others, strings.Join(others, " | "))
+		c.alternatives = append(c.alternatives, alternatives)
 		c.productNames = append(c.productNames, strings.Join(productNames, " | "))
 		all = append(all, "("+strings.Join(slices.Concat([]string{allOf("", gramsOf(term))}, names, others), " | ")+")")
 	}

@@ -47,106 +47,43 @@ func (q *Queries) AddWords(ctx context.Context, arg AddWordsParams) error {
 	return err
 }
 
-const countByCategory = `-- name: CountByCategory :many
-SELECT p.category_id, count(*) AS products
-FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
-WHERE p.published AND p.min_price_yen > 0
-    AND ($1::text = '' OR p.tokens @@ $1::text::tsquery)
-    AND (NOT $2::boolean OR NOT EXISTS (
-        SELECT FROM generate_subscripts($3::text[], 1) AS i
-        WHERE length(($3::text[])[i]) > 2 AND strpos(p.name_text, ($3::text[])[i]) = 0
-            AND NOT p.name_tokens @@ ($4::text[]::tsquery[])[i] AND strpos(p.full_text, ($3::text[])[i]) = 0
-            AND NOT (($5::text[])[i] <> '' AND p.tokens @@ ($5::text[]::tsquery[])[i])))
-    AND ($6::text = '' OR p.shop_id = $6)
-    AND p.max_price_yen >= $7 AND ($8::bigint = 0 OR p.min_price_yen <= $8)
-    AND ($9::bigint = 0 OR r.rating_sum * 10 >= $9 * r.review_count)
-    AND (NOT $10::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
-GROUP BY p.category_id ORDER BY p.category_id
-`
-
-type CountByCategoryParams struct {
-	Query       string
-	HasLongTerm bool
-	Terms       []string
-	Names       []string
-	Others      []string
-	ShopID      string
-	MinPrice    int64
-	MaxPrice    int64
-	MinRating   int64
-	InStockOnly bool
-}
-
-type CountByCategoryRow struct {
-	CategoryID string
-	Products   int64
-}
-
-// カテゴリで絞る前の件数。ほかの条件は SearchProducts と揃える。
-func (q *Queries) CountByCategory(ctx context.Context, arg CountByCategoryParams) ([]CountByCategoryRow, error) {
-	rows, err := q.db.Query(ctx, countByCategory,
-		arg.Query,
-		arg.HasLongTerm,
-		arg.Terms,
-		arg.Names,
-		arg.Others,
-		arg.ShopID,
-		arg.MinPrice,
-		arg.MaxPrice,
-		arg.MinRating,
-		arg.InStockOnly,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []CountByCategoryRow
-	for rows.Next() {
-		var i CountByCategoryRow
-		if err := rows.Scan(&i.CategoryID, &i.Products); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const countMatches = `-- name: CountMatches :one
+WITH other_hits AS MATERIALIZED (
+    SELECT q.id, array_agg(t.place) AS places
+    FROM unnest($1::text[]) WITH ORDINALITY AS t(expr, place) JOIN products q ON q.published AND q.tokens @@ t.expr::tsquery
+    WHERE t.expr <> '' GROUP BY q.id
+)
 SELECT count(*) FROM (
-    SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
-    WHERE p.published AND p.min_price_yen > 0 AND ($1::text = '' OR p.shop_id = $1)
-        AND ($2::text = '' OR p.tokens @@ $2::text::tsquery)
-        AND (NOT $3::boolean OR NOT EXISTS (
-            SELECT FROM generate_subscripts($4::text[], 1) AS i
-            WHERE length(($4::text[])[i]) > 2 AND strpos(p.name_text, ($4::text[])[i]) = 0
-                AND NOT p.name_tokens @@ ($5::text[]::tsquery[])[i] AND strpos(p.full_text, ($4::text[])[i]) = 0
-                AND NOT (($6::text[])[i] <> '' AND p.tokens @@ ($6::text[]::tsquery[])[i])))
-    LIMIT $7
+    SELECT FROM (
+        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock FROM products c
+        WHERE c.published AND c.min_price_yen > 0 AND ($2::text = '' OR c.shop_id = $2)
+            AND ($3::text = '' OR c.tokens @@ $3::text::tsquery)
+        OFFSET 0
+    ) AS p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN other_hits oh ON oh.id = p.id
+    WHERE NOT $4::boolean OR NOT EXISTS (
+            SELECT FROM unnest($5::text[]) WITH ORDINALITY AS t(term, place)
+            WHERE length(t.term) > 2 AND strpos(p.name_text, t.term) = 0 AND (t.place = ANY(oh.places)) IS NOT TRUE AND strpos(p.full_text, t.term) = 0)
+    LIMIT $6
 ) AS matches
 `
 
 type CountMatchesParams struct {
-	ShopID      string
-	Query       string
-	HasLongTerm bool
-	Terms       []string
-	Names       []string
-	Others      []string
-	MaxRows     int32
+	Alternatives []string
+	ShopID       string
+	Query        string
+	HasLongTerm  bool
+	Terms        []string
+	MaxRows      int32
 }
 
 // 言葉に合う商品の数。絞り込みは見ない。max_rows まで数えたら止める。言葉の条件は SearchProducts と揃える。
 func (q *Queries) CountMatches(ctx context.Context, arg CountMatchesParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countMatches,
+		arg.Alternatives,
 		arg.ShopID,
 		arg.Query,
 		arg.HasLongTerm,
 		arg.Terms,
-		arg.Names,
-		arg.Others,
 		arg.MaxRows,
 	)
 	var count int64
@@ -200,6 +137,30 @@ type FillSkuNameParams struct {
 func (q *Queries) FillSkuName(ctx context.Context, arg FillSkuNameParams) error {
 	_, err := q.db.Exec(ctx, fillSkuName, arg.ID, arg.Name)
 	return err
+}
+
+const findSkuProduct = `-- name: FindSkuProduct :many
+SELECT product_id FROM skus WHERE id = $1
+`
+
+func (q *Queries) FindSkuProduct(ctx context.Context, id string) ([]string, error) {
+	rows, err := q.db.Query(ctx, findSkuProduct, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var product_id string
+		if err := rows.Scan(&product_id); err != nil {
+			return nil, err
+		}
+		items = append(items, product_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const getShopName = `-- name: GetShopName :one
@@ -291,7 +252,8 @@ func (q *Queries) ListOldTextProducts(ctx context.Context, arg ListOldTextProduc
 }
 
 const listOpenCategories = `-- name: ListOpenCategories :many
-SELECT DISTINCT p.category_id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.published AND p.min_price_yen > 0 AND p.category_id <> ''
+SELECT c.id::text FROM categories c WHERE EXISTS (
+    SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.category_id = c.id::text AND p.published AND p.min_price_yen > 0)
 `
 
 // いま見せられる商品があるカテゴリ。上のカテゴリは含めない。
@@ -303,11 +265,11 @@ func (q *Queries) ListOpenCategories(ctx context.Context) ([]string, error) {
 	defer rows.Close()
 	var items []string
 	for rows.Next() {
-		var category_id string
-		if err := rows.Scan(&category_id); err != nil {
+		var c_id string
+		if err := rows.Scan(&c_id); err != nil {
 			return nil, err
 		}
-		items = append(items, category_id)
+		items = append(items, c_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -346,11 +308,11 @@ func (q *Queries) ListOpenShops(ctx context.Context) ([]ListOpenShopsRow, error)
 }
 
 const listPopularProducts = `-- name: ListPopularProducts :many
-SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.popularity > 0
-    AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+    AND p.in_stock
 ORDER BY p.popularity DESC, p.id DESC LIMIT $1
 `
 
@@ -403,7 +365,7 @@ func (q *Queries) ListPopularProducts(ctx context.Context, maxRows int32) ([]Lis
 
 const listProductsByIDs = `-- name: ListProductsByIDs :many
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
-    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id = ANY($1::uuid[])
@@ -500,11 +462,11 @@ WITH seeds AS (
     FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN interests i ON i.category_id = p.category_id LEFT JOIN together g ON g.product_id = p.id
     WHERE p.published AND p.min_price_yen > 0 AND p.id <> ALL($1::uuid[])
         AND (p.category_id IN (SELECT category_id FROM interests) OR p.id IN (SELECT product_id FROM together))
-        AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+        AND p.in_stock
 ), ranked AS (
     SELECT id, score / row_number() OVER (PARTITION BY category_id ORDER BY score DESC, popularity DESC, id DESC) AS score FROM scored
 )
-SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM ranked k JOIN products p ON p.id = k.id JOIN shops s ON s.shop_id = p.shop_id LEFT JOIN ratings r ON r.product_id = p.id
 ORDER BY k.score DESC, p.popularity DESC, p.id DESC LIMIT $2
@@ -570,12 +532,12 @@ WITH together AS (
     WHERE a.product_id = $1 GROUP BY b.product_id
 )
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
-    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id LEFT JOIN together g ON g.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id <> $1
     AND (g.times > 0 OR p.category_id = (SELECT c.category_id FROM products c WHERE c.id = $1))
-ORDER BY in_stock DESC, coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT $2
+ORDER BY p.in_stock DESC, coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT $2
 `
 
 type ListRelatedProductsParams struct {
@@ -788,6 +750,29 @@ func (q *Queries) LockProduct(ctx context.Context, id string) (LockProductRow, e
 	return i, err
 }
 
+const lockSku = `-- name: LockSku :exec
+SELECT pg_advisory_xact_lock(hashtextextended('search.sku.' || $1::text, 0))
+`
+
+// 同じSKUの在庫と商品の知らせを同時に処理しても、互いの変更を見落とさないように、SKUごとに1つずつ行う。
+// 止め合わないように、商品を占有する前に、IDの順に呼ぶ。
+func (q *Queries) LockSku(ctx context.Context, skuID string) error {
+	_, err := q.db.Exec(ctx, lockSku, skuID)
+	return err
+}
+
+const refreshInStock = `-- name: RefreshInStock :exec
+UPDATE products p SET in_stock = t.in_stock
+FROM (SELECT EXISTS (SELECT FROM skus k JOIN stocks s ON s.sku_id = k.id WHERE k.product_id = $1 AND k.active AND s.available > 0) AS in_stock) AS t
+WHERE p.id = $1 AND p.in_stock <> t.in_stock
+`
+
+// 買えるSKUが1つでもあるかを、商品に写す。先に LockProduct で占有しておく。
+func (q *Queries) RefreshInStock(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, refreshInStock, id)
+	return err
+}
+
 const refreshPopularity = `-- name: RefreshPopularity :exec
 UPDATE products p SET popularity = t.units
 FROM (
@@ -866,7 +851,7 @@ func (q *Queries) SaveSku(ctx context.Context, arg SaveSkuParams) error {
 	return err
 }
 
-const searchProducts = `-- name: SearchProducts :many
+const searchProducts = `-- name: SearchProducts :one
 WITH liked AS (
     SELECT p.id, p.category_id, p.shop_id, p.min_price_yen, (1.0 / t.place / sum(1.0 / t.place) OVER ())::float8 AS weight
     FROM unnest($1::uuid[]) WITH ORDINALITY AS t(id, place) JOIN products p ON p.id = t.id
@@ -882,133 +867,116 @@ WITH liked AS (
     GROUP BY l.id, l.weight, b.product_id
 ), together AS (
     SELECT product_id, sum(weight * least(times, 5) / 5) AS weight FROM pairs GROUP BY product_id
+), other_hits AS MATERIALIZED (
+    SELECT q.id, array_agg(t.place) AS places
+    FROM unnest($2::text[]) WITH ORDINALITY AS t(expr, place) JOIN products q ON q.published AND q.tokens @@ t.expr::tsquery
+    WHERE t.expr <> '' GROUP BY q.id
+), name_hits AS MATERIALIZED (
+    SELECT q.id, array_agg(t.place) AS places
+    FROM unnest($3::text[]) WITH ORDINALITY AS t(expr, place) JOIN products q ON q.published AND q.tokens @@ t.expr::tsquery
+    WHERE t.expr <> '' AND $4::text = 'relevance' GROUP BY q.id
+), hits AS MATERIALIZED (
+    SELECT p.id, p.category_id,
+        CASE $4
+            -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
+            WHEN 'relevance' THEN coalesce((
+                SELECT sum(CASE WHEN strpos(p.name_text, t.term) > 0 THEN 2 WHEN t.place = ANY(nh.places) THEN 1 ELSE 0 END)
+                FROM unnest($5::text[]) WITH ORDINALITY AS t(term, place)), 0)
+            WHEN 'price_asc' THEN -p.min_price_yen
+            WHEN 'price_desc' THEN p.min_price_yen
+            WHEN 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0)
+            WHEN 'popular' THEN p.popularity
+            ELSE 0 END::float8 AS key1,
+        CASE $4
+            WHEN 'relevance' THEN ln(1 + p.popularity::float8) + 3 * (
+                coalesce(0.5 * lc.weight * exp(-abs(ln(p.min_price_yen::float8) - lc.price)), 0) + coalesce(0.3 * g.weight, 0) + coalesce(0.2 * ls.weight, 0))
+            WHEN 'rating' THEN coalesce(r.review_count, 0)
+            ELSE 0 END::float8 AS key2
+    FROM (
+        -- OFFSET 0 は、ほかの表とつなぐ都合で、索引の代わりに tokens を1件ずつ読む計画が選ばれるのを防ぐ。
+        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock FROM products c
+        WHERE c.published AND c.min_price_yen > 0
+            AND ($6::text = '' OR c.tokens @@ $6::text::tsquery)
+            AND ($7::text = '' OR c.shop_id = $7)
+            AND c.max_price_yen >= $8 AND ($9::bigint = 0 OR c.min_price_yen <= $9)
+            AND (NOT $10::boolean OR c.in_stock)
+        OFFSET 0
+    ) AS p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
+        LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
+        LEFT JOIN other_hits oh ON oh.id = p.id LEFT JOIN name_hits nh ON nh.id = p.id
+    WHERE (NOT $11::boolean OR NOT EXISTS (
+            SELECT FROM unnest($5::text[]) WITH ORDINALITY AS t(term, place)
+            WHERE length(t.term) > 2 AND strpos(p.name_text, t.term) = 0 AND (t.place = ANY(oh.places)) IS NOT TRUE AND strpos(p.full_text, t.term) = 0))
+        AND ($12::bigint = 0 OR r.rating_sum * 10 >= $12 * r.review_count)
+), counts AS (
+    SELECT category_id, count(*) AS products FROM hits GROUP BY category_id
 )
-SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
-    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
-    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
-FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
-    LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
-WHERE p.published AND p.min_price_yen > 0
-    AND ($2::text = '' OR p.tokens @@ $2::text::tsquery)
-    AND (NOT $3::boolean OR NOT EXISTS (
-        SELECT FROM generate_subscripts($4::text[], 1) AS i
-        WHERE length(($4::text[])[i]) > 2 AND strpos(p.name_text, ($4::text[])[i]) = 0
-            AND NOT p.name_tokens @@ ($5::text[]::tsquery[])[i] AND strpos(p.full_text, ($4::text[])[i]) = 0
-            AND NOT (($6::text[])[i] <> '' AND p.tokens @@ ($6::text[]::tsquery[])[i])))
-    AND (NOT $7::boolean OR p.category_id = ANY($8::text[]))
-    AND ($9::text = '' OR p.shop_id = $9)
-    AND p.max_price_yen >= $10 AND ($11::bigint = 0 OR p.min_price_yen <= $11)
-    AND ($12::bigint = 0 OR r.rating_sum * 10 >= $12 * r.review_count)
-    AND (NOT $13::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
-ORDER BY
-    -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
-    CASE WHEN $14::text = 'relevance' THEN (
-        SELECT sum(CASE WHEN strpos(p.name_text, ($4::text[])[i]) > 0 THEN 2 WHEN p.name_tokens @@ ($15::text[]::tsquery[])[i] THEN 1 ELSE 0 END)
-        FROM generate_subscripts($4::text[], 1) AS i) END DESC,
-    CASE WHEN $14 = 'price_asc' THEN p.min_price_yen END,
-    CASE WHEN $14 = 'price_desc' THEN p.min_price_yen END DESC,
-    CASE WHEN $14 = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
-    CASE WHEN $14 = 'rating' THEN coalesce(r.review_count, 0) END DESC,
-    CASE WHEN $14 = 'relevance' THEN ln(1 + p.popularity::float8) + 3 * (
-        coalesce(0.5 * lc.weight * exp(-abs(ln(p.min_price_yen::float8) - lc.price)), 0) + coalesce(0.3 * g.weight, 0) + coalesce(0.2 * ls.weight, 0)) END DESC,
-    CASE WHEN $14 = 'popular' THEN p.popularity END DESC,
-    p.id DESC
-LIMIT $16 OFFSET $17
+SELECT ARRAY(
+        SELECT h.id FROM hits h WHERE NOT $13::boolean OR h.category_id = ANY($14::text[])
+        ORDER BY h.key1 DESC, h.key2 DESC, h.id DESC LIMIT $15 OFFSET $16
+    )::uuid[] AS product_ids,
+    ARRAY(SELECT category_id FROM counts ORDER BY category_id)::text[] AS category_ids,
+    ARRAY(SELECT products FROM counts ORDER BY category_id)::bigint[] AS category_counts
 `
 
 type SearchProductsParams struct {
 	LikedIds     []string
-	Query        string
-	HasLongTerm  bool
+	Alternatives []string
+	ProductNames []string
+	Sort         string
 	Terms        []string
-	Names        []string
-	Others       []string
-	ByCategory   bool
-	CategoryIds  []string
+	Query        string
 	ShopID       string
 	MinPrice     int64
 	MaxPrice     int64
-	MinRating    int64
 	InStockOnly  bool
-	Sort         string
-	ProductNames []string
+	HasLongTerm  bool
+	MinRating    int64
+	ByCategory   bool
+	CategoryIds  []string
 	MaxRows      int32
 	Skip         int32
 }
 
 type SearchProductsRow struct {
-	ID          string
-	ShopID      string
-	ShopName    string
-	Name        string
-	CategoryID  string
-	ImageUrl    string
-	MinPriceYen int64
-	MaxPriceYen int64
-	InStock     bool
-	ReviewCount int64
-	RatingSum   int64
+	ProductIds     []string
+	CategoryIds    []string
+	CategoryCounts []int64
 }
 
+// 条件に合う商品を1回だけ選び、そのページの商品のIDと、カテゴリで絞る前のカテゴリごとの件数を、まとめて返す。中身は ListProductsByIDs で取る。
+//
 // query で索引を引く。2文字までの言葉は、それだけで正しく探せる。
-// 3文字以上の言葉（has_long_term）は、離れた場所にある文字の組にも当たるので、terms の文字そのものか、同じ順番の names（名前の読みと言い換え）か
-// others（説明も含めた言い換え）があることを、読むのが軽い順に確かめる。
-// 式は、1件ごとに読み直さないように、配列ごと tsquery にする。
-// 探す言葉がないときは、tokens と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
-// 並べ方は、どれも最後に新しい順で揃える。
+// 3文字以上の言葉（has_long_term）は、離れた場所にある文字の組にも当たるので、terms の文字そのものか、同じ順番の alternatives（読みと言い換え）があることを確かめる。
+// tokens は大きく、1件ずつ読むと遅い。alternatives と product_names に合う商品は、索引だけで先に選んでおく（other_hits と name_hits）。
+// 並べ方は、大きい順に並べる2つの数（key1、key2）にし、最後に新しい順で揃える。
 // liked（見た商品など）があれば、近さを 0 から 1 で付ける。先にあるものほど重い。
 //
 //	同じカテゴリで値段も近い: 0.5、一緒に買われている（5回で頭打ち）: 0.3、同じ店舗: 0.2
 //
 // 近さは売れた数と合わせて使い、近さ 1 は、売れた数の約20倍（e の3乗）にあたる。よく売れている商品を、少し近いだけの商品が追い越さない。
-func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) ([]SearchProductsRow, error) {
-	rows, err := q.db.Query(ctx, searchProducts,
+func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) (SearchProductsRow, error) {
+	row := q.db.QueryRow(ctx, searchProducts,
 		arg.LikedIds,
-		arg.Query,
-		arg.HasLongTerm,
+		arg.Alternatives,
+		arg.ProductNames,
+		arg.Sort,
 		arg.Terms,
-		arg.Names,
-		arg.Others,
-		arg.ByCategory,
-		arg.CategoryIds,
+		arg.Query,
 		arg.ShopID,
 		arg.MinPrice,
 		arg.MaxPrice,
-		arg.MinRating,
 		arg.InStockOnly,
-		arg.Sort,
-		arg.ProductNames,
+		arg.HasLongTerm,
+		arg.MinRating,
+		arg.ByCategory,
+		arg.CategoryIds,
 		arg.MaxRows,
 		arg.Skip,
 	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var items []SearchProductsRow
-	for rows.Next() {
-		var i SearchProductsRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.ShopID,
-			&i.ShopName,
-			&i.Name,
-			&i.CategoryID,
-			&i.ImageUrl,
-			&i.MinPriceYen,
-			&i.MaxPriceYen,
-			&i.InStock,
-			&i.ReviewCount,
-			&i.RatingSum,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	var i SearchProductsRow
+	err := row.Scan(&i.ProductIds, &i.CategoryIds, &i.CategoryCounts)
+	return i, err
 }
 
 const setCategory = `-- name: SetCategory :execrows
@@ -1106,8 +1074,7 @@ func (q *Queries) SetStock(ctx context.Context, arg SetStockParams) error {
 }
 
 const setText = `-- name: SetText :exec
-UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector($5::text[]),
-    name_tokens = array_to_tsvector($6::text[]), text_version = $4 WHERE id = $1
+UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector($5::text[]), text_version = $4 WHERE id = $1
 `
 
 type SetTextParams struct {
@@ -1116,7 +1083,6 @@ type SetTextParams struct {
 	FullText    string
 	TextVersion int64
 	Tokens      []string
-	NameTokens  []string
 }
 
 func (q *Queries) SetText(ctx context.Context, arg SetTextParams) error {
@@ -1126,7 +1092,6 @@ func (q *Queries) SetText(ctx context.Context, arg SetTextParams) error {
 		arg.FullText,
 		arg.TextVersion,
 		arg.Tokens,
-		arg.NameTokens,
 	)
 	return err
 }

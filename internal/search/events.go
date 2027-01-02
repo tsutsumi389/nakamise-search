@@ -22,7 +22,7 @@ func Subscribe(s *event.Subscriber) {
 		return saveProduct(ctx, store.New(tx), m.ShopID, e)
 	})
 	event.On(s, func(ctx context.Context, tx pgx.Tx, _ event.Meta, e *inventoryv1.StockChanged) error {
-		return store.New(tx).SetStock(ctx, store.SetStockParams{SkuID: e.GetSkuId(), Available: e.GetAvailable(), Revision: e.GetRevision()})
+		return saveStock(ctx, store.New(tx), e)
 	})
 	event.On(s, func(ctx context.Context, tx pgx.Tx, _ event.Meta, e *supportv1.ProductRatingChanged) error {
 		return store.New(tx).SetRating(ctx, store.SetRatingParams{ProductID: e.GetProductId(), Revision: e.GetRevision(), ReviewCount: e.GetReviewCount(), RatingSum: e.GetRatingSum()})
@@ -61,6 +61,29 @@ func Subscribe(s *event.Subscriber) {
 	})
 }
 
+func saveStock(ctx context.Context, q *store.Queries, e *inventoryv1.StockChanged) error {
+	if err := q.LockSku(ctx, e.GetSkuId()); err != nil {
+		return err
+	}
+	if err := q.SetStock(ctx, store.SetStockParams{SkuID: e.GetSkuId(), Available: e.GetAvailable(), Revision: e.GetRevision()}); err != nil {
+		return err
+	}
+	// 商品がまだ届いていなければ空。届いたときに saveProduct が写す。
+	ids, err := q.FindSkuProduct(ctx, e.GetSkuId())
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if _, err := q.LockProduct(ctx, id); err != nil {
+			return err
+		}
+		if err := q.RefreshInStock(ctx, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalogv1.ProductChanged) error {
 	c := e.GetContent()
 	p := store.SaveProductParams{
@@ -81,6 +104,16 @@ func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalo
 	if err := q.LockIndex(ctx); err != nil {
 		return err
 	}
+	var skuIDs []string
+	for _, s := range e.GetSkus() {
+		skuIDs = append(skuIDs, s.GetId())
+	}
+	slices.Sort(skuIDs)
+	for _, id := range skuIDs {
+		if err := q.LockSku(ctx, id); err != nil {
+			return err
+		}
+	}
 	if n, err := q.SaveProduct(ctx, p); err != nil || n == 0 {
 		return err
 	}
@@ -88,6 +121,9 @@ func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalo
 		if err := q.SaveSku(ctx, store.SaveSkuParams{ID: s.GetId(), ProductID: p.ID, Active: s.GetActive(), Name: s.GetName()}); err != nil {
 			return err
 		}
+	}
+	if err := q.RefreshInStock(ctx, p.ID); err != nil {
+		return err
 	}
 	return index(ctx, q, p.ID)
 }
@@ -151,9 +187,9 @@ func index(ctx context.Context, q *store.Queries, productIDs ...string) error {
 		if err := q.AddWords(ctx, vocabulary(id, slices.Concat([]string{p.Name}, p.OptionNames, categoryNames))); err != nil {
 			return err
 		}
-		full, names := d.full(), d.nameTokens()
+		full := d.full()
 		if err := q.SetText(ctx, store.SetTextParams{
-			ID: id, NameText: normalize(p.Name), FullText: full, Tokens: append(gramsOf(full), names...), NameTokens: names, TextVersion: textVersion,
+			ID: id, NameText: normalize(p.Name), FullText: full, Tokens: append(gramsOf(full), d.nameTokens()...), TextVersion: textVersion,
 		}); err != nil {
 			return err
 		}

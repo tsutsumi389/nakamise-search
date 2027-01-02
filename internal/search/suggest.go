@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	searchv1 "github.com/tsutsumi389/nakamise-contracts/gen/go/nakamise/search/v1"
@@ -9,15 +10,31 @@ import (
 	"github.com/tsutsumi389/nakamise-search/internal/store"
 )
 
-// search は、p の言葉の条件を c にする。
-func (c condition) search(p store.SearchProductsParams) store.SearchProductsParams {
-	p.Query, p.HasLongTerm, p.Terms, p.Names, p.Others, p.ProductNames = c.query, c.hasLongTerm, c.terms, c.names, c.others, c.productNames
-	return p
+// search は、c の言葉と p の絞り込みで商品を探し、見せる順のIDと、カテゴリごとの件数を返す。
+func search(ctx context.Context, q *store.Queries, c condition, p store.SearchProductsParams) (store.SearchProductsRow, error) {
+	p.Query, p.HasLongTerm, p.Terms, p.Alternatives, p.ProductNames = c.query, c.hasLongTerm, c.terms, c.alternatives, c.productNames
+	return q.SearchProducts(ctx, p)
+}
+
+// hitsOf は、ids の順に、商品の中身を返す。
+func hitsOf(ctx context.Context, q *store.Queries, ids []string) ([]*searchv1.ProductHit, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := q.ListProductsByIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	var res []*searchv1.ProductHit
+	for _, r := range rows {
+		res = append(res, toProto(store.ListRelatedProductsRow(r)))
+	}
+	return res, nil
 }
 
 // countMatches は、絞り込みを除いて、言葉に合う商品を most まで数える。
 func countMatches(ctx context.Context, q *store.Queries, c condition, shopID string, most int32) (int64, error) {
-	return q.CountMatches(ctx, store.CountMatchesParams{Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ShopID: shopID, MaxRows: most})
+	return q.CountMatches(ctx, store.CountMatchesParams{Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Alternatives: c.alternatives, ShopID: shopID, MaxRows: most})
 }
 
 // suggest は、terms に合う商品が1つもないときに、打ち間違いを直した言葉と、代わりに見せる商品を res に入れる。
@@ -53,30 +70,33 @@ func suggest(ctx context.Context, q *store.Queries, res *searchv1.SearchProducts
 			return err
 		} else if n > 0 {
 			res.SuggestedQuery = strings.Join(fixed, " ")
-			rows, err := q.SearchProducts(ctx, c.search(p))
-			for _, r := range rows {
-				res.SimilarProducts = append(res.SimilarProducts, toProto(store.ListRelatedProductsRow(r)))
+			r, err := search(ctx, q, c, p)
+			if err != nil {
+				return err
 			}
+			res.SimilarProducts, err = hitsOf(ctx, q, r.ProductIds)
 			return err
 		}
 	}
 
 	// すべてに合う商品はないので、言葉ごとに探し、交互に並べる。
-	lists := make([][]store.SearchProductsRow, len(found))
+	lists := make([][]string, len(found))
 	for i, t := range found {
-		var err error
-		if lists[i], err = q.SearchProducts(ctx, conditionFor([]string{t}).search(p)); err != nil {
+		r, err := search(ctx, q, conditionFor([]string{t}), p)
+		if err != nil {
 			return err
 		}
+		lists[i] = r.ProductIds
 	}
-	seen := map[string]bool{}
+	var ids []string
 	for place := range maxSimilar {
-		for _, rows := range lists {
-			if place < len(rows) && !seen[rows[place].ID] && len(res.SimilarProducts) < maxSimilar {
-				seen[rows[place].ID] = true
-				res.SimilarProducts = append(res.SimilarProducts, toProto(store.ListRelatedProductsRow(rows[place])))
+		for _, list := range lists {
+			if place < len(list) && len(ids) < maxSimilar && !slices.Contains(ids, list[place]) {
+				ids = append(ids, list[place])
 			}
 		}
 	}
-	return nil
+	var err error
+	res.SimilarProducts, err = hitsOf(ctx, q, ids)
+	return err
 }

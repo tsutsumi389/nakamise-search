@@ -43,12 +43,12 @@ var sorts = map[searchv1.SortOrder]string{
 
 // searchTx は、商品を探す問い合わせを、毎回その条件に合わせて計画させる。
 // 使い回しの計画では、条件のない一覧でも1件しか当たらないと見積もられ、商品が増えると何倍も遅くなる。
-var searchTx = pgx.TxOptions{BeginQuery: "BEGIN READ ONLY; SET LOCAL plan_cache_mode = force_custom_plan"}
+// 計画を機械語に直す時間は、短い検索では無駄になるので止める。選んだ商品の一覧は、ディスクに書き出さずに済む広さにする。
+var searchTx = pgx.TxOptions{BeginQuery: "BEGIN READ ONLY; SET LOCAL plan_cache_mode = force_custom_plan; SET LOCAL jit = off; SET LOCAL work_mem = '16MB'"}
 
 // wordTx は、言葉で探すときに、必ず索引を使わせる。
 // 多くの商品に当たる言葉では、PostgreSQL は表を最初から読む計画を選ぶ。大きい tokens を1件ずつ読む時間を見積もらないので、何倍も遅くなる。
-// 計画を機械語に直す時間も、短い検索では無駄になるので止める。
-var wordTx = pgx.TxOptions{BeginQuery: searchTx.BeginQuery + "; SET LOCAL enable_seqscan = off; SET LOCAL jit = off"}
+var wordTx = pgx.TxOptions{BeginQuery: searchTx.BeginQuery + "; SET LOCAL enable_seqscan = off"}
 
 // Handler は SearchService の実装。
 type Handler struct{ DB *pgxpool.Pool }
@@ -98,8 +98,8 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 		}
 		under = newTree(rows).under(m.GetCategoryId())
 	}
-	var rows []store.SearchProductsRow
-	var counts []store.CountByCategoryRow
+	var found store.SearchProductsRow
+	next := false
 	res := &searchv1.SearchProductsResponse{}
 	tx := searchTx
 	if c.query != "" {
@@ -118,20 +118,21 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 				c, terms = conditionFor(parts), parts
 			}
 		}
-		params := c.search(store.SearchProductsParams{
+		params := store.SearchProductsParams{
 			ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
 			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip), LikedIds: liked,
-		})
-		if rows, err = q.SearchProducts(ctx, params); err != nil {
+		}
+		if found, err = search(ctx, q, c, params); err != nil {
 			return err
 		}
-		if counts, err = q.CountByCategory(ctx, store.CountByCategoryParams{
-			Query: c.query, HasLongTerm: c.hasLongTerm, Terms: c.terms, Names: c.names, Others: c.others, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
-			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(),
-		}); err != nil {
+		ids := found.ProductIds
+		if len(ids) > size {
+			ids, next = ids[:size], true
+		}
+		if res.Products, err = hitsOf(ctx, q, ids); err != nil {
 			return err
 		}
-		if len(rows) > 0 || len(counts) > 0 || skip > 0 || c.query == "" {
+		if len(ids) > 0 || len(found.CategoryIds) > 0 || skip > 0 || c.query == "" {
 			return nil
 		}
 		if n, err := countMatches(ctx, q, c, m.GetShopId(), 1); err != nil || n > 0 {
@@ -142,19 +143,14 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) > size {
-		rows = rows[:size]
-		if skip+size <= maxSkip {
-			res.NextPageToken = strconv.Itoa(skip + size)
-		}
+	if next && skip+size <= maxSkip {
+		res.NextPageToken = strconv.Itoa(skip + size)
 	}
-	for _, r := range rows {
-		res.Products = append(res.Products, toProto(store.ListRelatedProductsRow(r)))
-	}
-	for _, c := range counts {
-		res.Categories = append(res.Categories, &searchv1.CategoryCount{CategoryId: c.CategoryID, Count: c.Products})
-		if under == nil || slices.Contains(under, c.CategoryID) {
-			res.Total += c.Products
+	for i, id := range found.CategoryIds {
+		n := found.CategoryCounts[i]
+		res.Categories = append(res.Categories, &searchv1.CategoryCount{CategoryId: id, Count: n})
+		if under == nil || slices.Contains(under, id) {
+			res.Total += n
 		}
 	}
 	return connect.NewResponse(res), nil

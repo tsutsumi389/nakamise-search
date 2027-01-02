@@ -29,7 +29,9 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 - 呼び出し元に見せるエラーは `connect.NewError` で返します。それ以外のエラーは、共通部品がログに残し、中身を隠して返します。
 - 起動、認証、イベント、他のサービスの呼び出しは [nakamise-service-kit](https://github.com/tsutsumi389/nakamise-service-kit) を使い、ここで作り直しません。
 - コメント、エラーの文、コミットの文は日本語で書きます。
-- `SearchProducts` と `CountByCategory` の絞り込みの条件と、それに `CountMatches` を加えた3つの言葉の条件は、必ず揃えます。
+- `SearchProducts` と `CountMatches` の言葉の条件は、必ず揃えます。
+- `products` の `tokens` は大きいので、問い合わせでは索引だけで使い、見つかった商品の `tokens` を1件ずつ読む条件や並べ方を書きません。商品が増えると何倍も遅くなります。
+- 在庫か種類を変える処理では、`LockSku` で占有し、最後に `RefreshInStock` で `products.in_stock` に写します。
 - 揃え方、読みの印、辞書の版を変えたら、`text.go` の `textVersion` を増やします。保存している文は、起動した後に作り直されます。`synonyms.txt` は探すときだけ使うので、増やさなくて構いません。
 
 ## 他のリポジトリと合わせる変更

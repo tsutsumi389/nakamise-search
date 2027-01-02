@@ -62,8 +62,7 @@ SELECT id FROM products ORDER BY id;
 SELECT id FROM products WHERE text_version < sqlc.arg(version) ORDER BY id LIMIT sqlc.arg(max_rows);
 
 -- name: SetText :exec
-UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector(sqlc.arg(tokens)::text[]),
-    name_tokens = array_to_tsvector(sqlc.arg(name_tokens)::text[]), text_version = $4 WHERE id = $1;
+UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector(sqlc.arg(tokens)::text[]), text_version = $4 WHERE id = $1;
 
 -- name: DeleteWords :exec
 DELETE FROM words WHERE product_id = $1;
@@ -81,6 +80,20 @@ GROUP BY w.word, w.reading ORDER BY w.word, w.reading;
 -- name: SetStock :exec
 INSERT INTO stocks (sku_id, available, revision) VALUES ($1, $2, $3)
 ON CONFLICT (sku_id) DO UPDATE SET available = excluded.available, revision = excluded.revision WHERE stocks.revision < excluded.revision;
+
+-- 同じSKUの在庫と商品の知らせを同時に処理しても、互いの変更を見落とさないように、SKUごとに1つずつ行う。
+-- 止め合わないように、商品を占有する前に、IDの順に呼ぶ。
+-- name: LockSku :exec
+SELECT pg_advisory_xact_lock(hashtextextended('search.sku.' || sqlc.arg(sku_id)::text, 0));
+
+-- name: FindSkuProduct :many
+SELECT product_id FROM skus WHERE id = $1;
+
+-- 買えるSKUが1つでもあるかを、商品に写す。先に LockProduct で占有しておく。
+-- name: RefreshInStock :exec
+UPDATE products p SET in_stock = t.in_stock
+FROM (SELECT EXISTS (SELECT FROM skus k JOIN stocks s ON s.sku_id = k.id WHERE k.product_id = $1 AND k.active AND s.available > 0) AS in_stock) AS t
+WHERE p.id = $1 AND p.in_stock <> t.in_stock;
 
 -- name: SetRating :exec
 INSERT INTO ratings (product_id, revision, review_count, rating_sum) VALUES ($1, $2, $3, $4)
@@ -101,16 +114,16 @@ FROM (
 ) AS t
 WHERE p.id = t.id AND p.popularity <> t.units;
 
+-- 条件に合う商品を1回だけ選び、そのページの商品のIDと、カテゴリで絞る前のカテゴリごとの件数を、まとめて返す。中身は ListProductsByIDs で取る。
+--
 -- query で索引を引く。2文字までの言葉は、それだけで正しく探せる。
--- 3文字以上の言葉（has_long_term）は、離れた場所にある文字の組にも当たるので、terms の文字そのものか、同じ順番の names（名前の読みと言い換え）か
--- others（説明も含めた言い換え）があることを、読むのが軽い順に確かめる。
--- 式は、1件ごとに読み直さないように、配列ごと tsquery にする。
--- 探す言葉がないときは、tokens と full_text を読まずに済ませる。どちらも大きく、読むだけで時間がかかる。
--- 並べ方は、どれも最後に新しい順で揃える。
+-- 3文字以上の言葉（has_long_term）は、離れた場所にある文字の組にも当たるので、terms の文字そのものか、同じ順番の alternatives（読みと言い換え）があることを確かめる。
+-- tokens は大きく、1件ずつ読むと遅い。alternatives と product_names に合う商品は、索引だけで先に選んでおく（other_hits と name_hits）。
+-- 並べ方は、大きい順に並べる2つの数（key1、key2）にし、最後に新しい順で揃える。
 -- liked（見た商品など）があれば、近さを 0 から 1 で付ける。先にあるものほど重い。
 --   同じカテゴリで値段も近い: 0.5、一緒に買われている（5回で頭打ち）: 0.3、同じ店舗: 0.2
 -- 近さは売れた数と合わせて使い、近さ 1 は、売れた数の約20倍（e の3乗）にあたる。よく売れている商品を、少し近いだけの商品が追い越さない。
--- name: SearchProducts :many
+-- name: SearchProducts :one
 WITH liked AS (
     SELECT p.id, p.category_id, p.shop_id, p.min_price_yen, (1.0 / t.place / sum(1.0 / t.place) OVER ())::float8 AS weight
     FROM unnest(sqlc.arg(liked_ids)::uuid[]) WITH ORDINALITY AS t(id, place) JOIN products p ON p.id = t.id
@@ -126,67 +139,74 @@ WITH liked AS (
     GROUP BY l.id, l.weight, b.product_id
 ), together AS (
     SELECT product_id, sum(weight * least(times, 5) / 5) AS weight FROM pairs GROUP BY product_id
+), other_hits AS MATERIALIZED (
+    SELECT q.id, array_agg(t.place) AS places
+    FROM unnest(sqlc.arg(alternatives)::text[]) WITH ORDINALITY AS t(expr, place) JOIN products q ON q.published AND q.tokens @@ t.expr::tsquery
+    WHERE t.expr <> '' GROUP BY q.id
+), name_hits AS MATERIALIZED (
+    SELECT q.id, array_agg(t.place) AS places
+    FROM unnest(sqlc.arg(product_names)::text[]) WITH ORDINALITY AS t(expr, place) JOIN products q ON q.published AND q.tokens @@ t.expr::tsquery
+    WHERE t.expr <> '' AND sqlc.arg(sort)::text = 'relevance' GROUP BY q.id
+), hits AS MATERIALIZED (
+    SELECT p.id, p.category_id,
+        CASE sqlc.arg(sort)
+            -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
+            WHEN 'relevance' THEN coalesce((
+                SELECT sum(CASE WHEN strpos(p.name_text, t.term) > 0 THEN 2 WHEN t.place = ANY(nh.places) THEN 1 ELSE 0 END)
+                FROM unnest(sqlc.arg(terms)::text[]) WITH ORDINALITY AS t(term, place)), 0)
+            WHEN 'price_asc' THEN -p.min_price_yen
+            WHEN 'price_desc' THEN p.min_price_yen
+            WHEN 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0)
+            WHEN 'popular' THEN p.popularity
+            ELSE 0 END::float8 AS key1,
+        CASE sqlc.arg(sort)
+            WHEN 'relevance' THEN ln(1 + p.popularity::float8) + 3 * (
+                coalesce(0.5 * lc.weight * exp(-abs(ln(p.min_price_yen::float8) - lc.price)), 0) + coalesce(0.3 * g.weight, 0) + coalesce(0.2 * ls.weight, 0))
+            WHEN 'rating' THEN coalesce(r.review_count, 0)
+            ELSE 0 END::float8 AS key2
+    FROM (
+        -- OFFSET 0 は、ほかの表とつなぐ都合で、索引の代わりに tokens を1件ずつ読む計画が選ばれるのを防ぐ。
+        SELECT c.* FROM products c
+        WHERE c.published AND c.min_price_yen > 0
+            AND (sqlc.arg(query)::text = '' OR c.tokens @@ sqlc.arg(query)::text::tsquery)
+            AND (sqlc.arg(shop_id)::text = '' OR c.shop_id = sqlc.arg(shop_id))
+            AND c.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR c.min_price_yen <= sqlc.arg(max_price))
+            AND (NOT sqlc.arg(in_stock_only)::boolean OR c.in_stock)
+        OFFSET 0
+    ) AS p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
+        LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
+        LEFT JOIN other_hits oh ON oh.id = p.id LEFT JOIN name_hits nh ON nh.id = p.id
+    WHERE (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
+            SELECT FROM unnest(sqlc.arg(terms)::text[]) WITH ORDINALITY AS t(term, place)
+            WHERE length(t.term) > 2 AND strpos(p.name_text, t.term) = 0 AND (t.place = ANY(oh.places)) IS NOT TRUE AND strpos(p.full_text, t.term) = 0))
+        AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
+), counts AS (
+    SELECT category_id, count(*) AS products FROM hits GROUP BY category_id
 )
-SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
-    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
-    coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
-FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
-    LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
-WHERE p.published AND p.min_price_yen > 0
-    AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
-    AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
-        SELECT FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i
-        WHERE length((sqlc.arg(terms)::text[])[i]) > 2 AND strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) = 0
-            AND NOT p.name_tokens @@ (sqlc.arg(names)::text[]::tsquery[])[i] AND strpos(p.full_text, (sqlc.arg(terms)::text[])[i]) = 0
-            AND NOT ((sqlc.arg(others)::text[])[i] <> '' AND p.tokens @@ (sqlc.arg(others)::text[]::tsquery[])[i])))
-    AND (NOT sqlc.arg(by_category)::boolean OR p.category_id = ANY(sqlc.arg(category_ids)::text[]))
-    AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
-    AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
-    AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
-    AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
-ORDER BY
-    -- 商品名に、入れた言葉そのものがある商品、読みか言い換えがある商品、ほかの商品の順にする。
-    CASE WHEN sqlc.arg(sort)::text = 'relevance' THEN (
-        SELECT sum(CASE WHEN strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) > 0 THEN 2 WHEN p.name_tokens @@ (sqlc.arg(product_names)::text[]::tsquery[])[i] THEN 1 ELSE 0 END)
-        FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i) END DESC,
-    CASE WHEN sqlc.arg(sort) = 'price_asc' THEN p.min_price_yen END,
-    CASE WHEN sqlc.arg(sort) = 'price_desc' THEN p.min_price_yen END DESC,
-    CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.rating_sum::float8 / r.review_count, 0) END DESC,
-    CASE WHEN sqlc.arg(sort) = 'rating' THEN coalesce(r.review_count, 0) END DESC,
-    CASE WHEN sqlc.arg(sort) = 'relevance' THEN ln(1 + p.popularity::float8) + 3 * (
-        coalesce(0.5 * lc.weight * exp(-abs(ln(p.min_price_yen::float8) - lc.price)), 0) + coalesce(0.3 * g.weight, 0) + coalesce(0.2 * ls.weight, 0)) END DESC,
-    CASE WHEN sqlc.arg(sort) = 'popular' THEN p.popularity END DESC,
-    p.id DESC
-LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip);
-
--- カテゴリで絞る前の件数。ほかの条件は SearchProducts と揃える。
--- name: CountByCategory :many
-SELECT p.category_id, count(*) AS products
-FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
-WHERE p.published AND p.min_price_yen > 0
-    AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
-    AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
-        SELECT FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i
-        WHERE length((sqlc.arg(terms)::text[])[i]) > 2 AND strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) = 0
-            AND NOT p.name_tokens @@ (sqlc.arg(names)::text[]::tsquery[])[i] AND strpos(p.full_text, (sqlc.arg(terms)::text[])[i]) = 0
-            AND NOT ((sqlc.arg(others)::text[])[i] <> '' AND p.tokens @@ (sqlc.arg(others)::text[]::tsquery[])[i])))
-    AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
-    AND p.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR p.min_price_yen <= sqlc.arg(max_price))
-    AND (sqlc.arg(min_rating)::bigint = 0 OR r.rating_sum * 10 >= sqlc.arg(min_rating) * r.review_count)
-    AND (NOT sqlc.arg(in_stock_only)::boolean OR EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0))
-GROUP BY p.category_id ORDER BY p.category_id;
+SELECT ARRAY(
+        SELECT h.id FROM hits h WHERE NOT sqlc.arg(by_category)::boolean OR h.category_id = ANY(sqlc.arg(category_ids)::text[])
+        ORDER BY h.key1 DESC, h.key2 DESC, h.id DESC LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip)
+    )::uuid[] AS product_ids,
+    ARRAY(SELECT category_id FROM counts ORDER BY category_id)::text[] AS category_ids,
+    ARRAY(SELECT products FROM counts ORDER BY category_id)::bigint[] AS category_counts;
 
 -- 言葉に合う商品の数。絞り込みは見ない。max_rows まで数えたら止める。言葉の条件は SearchProducts と揃える。
 -- name: CountMatches :one
+WITH other_hits AS MATERIALIZED (
+    SELECT q.id, array_agg(t.place) AS places
+    FROM unnest(sqlc.arg(alternatives)::text[]) WITH ORDINALITY AS t(expr, place) JOIN products q ON q.published AND q.tokens @@ t.expr::tsquery
+    WHERE t.expr <> '' GROUP BY q.id
+)
 SELECT count(*) FROM (
-    SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
-    WHERE p.published AND p.min_price_yen > 0 AND (sqlc.arg(shop_id)::text = '' OR p.shop_id = sqlc.arg(shop_id))
-        AND (sqlc.arg(query)::text = '' OR p.tokens @@ sqlc.arg(query)::text::tsquery)
-        AND (NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
-            SELECT FROM generate_subscripts(sqlc.arg(terms)::text[], 1) AS i
-            WHERE length((sqlc.arg(terms)::text[])[i]) > 2 AND strpos(p.name_text, (sqlc.arg(terms)::text[])[i]) = 0
-                AND NOT p.name_tokens @@ (sqlc.arg(names)::text[]::tsquery[])[i] AND strpos(p.full_text, (sqlc.arg(terms)::text[])[i]) = 0
-                AND NOT ((sqlc.arg(others)::text[])[i] <> '' AND p.tokens @@ (sqlc.arg(others)::text[]::tsquery[])[i])))
+    SELECT FROM (
+        SELECT c.* FROM products c
+        WHERE c.published AND c.min_price_yen > 0 AND (sqlc.arg(shop_id)::text = '' OR c.shop_id = sqlc.arg(shop_id))
+            AND (sqlc.arg(query)::text = '' OR c.tokens @@ sqlc.arg(query)::text::tsquery)
+        OFFSET 0
+    ) AS p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN other_hits oh ON oh.id = p.id
+    WHERE NOT sqlc.arg(has_long_term)::boolean OR NOT EXISTS (
+            SELECT FROM unnest(sqlc.arg(terms)::text[]) WITH ORDINALITY AS t(term, place)
+            WHERE length(t.term) > 2 AND strpos(p.name_text, t.term) = 0 AND (t.place = ANY(oh.places)) IS NOT TRUE AND strpos(p.full_text, t.term) = 0)
     LIMIT sqlc.arg(max_rows)
 ) AS matches;
 
@@ -198,12 +218,12 @@ WITH together AS (
     WHERE a.product_id = sqlc.arg(product_id) GROUP BY b.product_id
 )
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
-    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id LEFT JOIN together g ON g.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id <> sqlc.arg(product_id)
     AND (g.times > 0 OR p.category_id = (SELECT c.category_id FROM products c WHERE c.id = sqlc.arg(product_id)))
-ORDER BY in_stock DESC, coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
+ORDER BY p.in_stock DESC, coalesce(g.times, 0) DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
 
 -- もとの商品と同じカテゴリの商品と、一緒に買われた商品に点を付け、在庫のあるものを点の順に返す。もとの商品は、先にあるものほど重い。
 -- 1つのカテゴリばかりにならないよう、カテゴリの中の順位で点を割ってから並べる。
@@ -224,28 +244,28 @@ WITH seeds AS (
     FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN interests i ON i.category_id = p.category_id LEFT JOIN together g ON g.product_id = p.id
     WHERE p.published AND p.min_price_yen > 0 AND p.id <> ALL(sqlc.arg(product_ids)::uuid[])
         AND (p.category_id IN (SELECT category_id FROM interests) OR p.id IN (SELECT product_id FROM together))
-        AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+        AND p.in_stock
 ), ranked AS (
     SELECT id, score / row_number() OVER (PARTITION BY category_id ORDER BY score DESC, popularity DESC, id DESC) AS score FROM scored
 )
-SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM ranked k JOIN products p ON p.id = k.id JOIN shops s ON s.shop_id = p.shop_id LEFT JOIN ratings r ON r.product_id = p.id
 ORDER BY k.score DESC, p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
 
 -- 直近90日に売れた商品だけを、売れた数の順に返す。
 -- name: ListPopularProducts :many
-SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, true AS in_stock,
+SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen, p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.popularity > 0
-    AND EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0)
+    AND p.in_stock
 ORDER BY p.popularity DESC, p.id DESC LIMIT sqlc.arg(max_rows);
 
 -- 渡した順に返す。
 -- name: ListProductsByIDs :many
 SELECT p.id, p.shop_id, s.name AS shop_name, p.name, p.category_id, p.image_url, p.min_price_yen, p.max_price_yen,
-    EXISTS (SELECT FROM skus k JOIN stocks t ON t.sku_id = k.id WHERE k.product_id = p.id AND k.active AND t.available > 0) AS in_stock,
+    p.in_stock,
     coalesce(r.review_count, 0)::bigint AS review_count, coalesce(r.rating_sum, 0)::bigint AS rating_sum
 FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id
 WHERE p.published AND p.min_price_yen > 0 AND p.id = ANY(sqlc.arg(product_ids)::uuid[])
@@ -264,4 +284,5 @@ SELECT s.shop_id, s.name FROM shops s WHERE s.active AND EXISTS (SELECT FROM pro
 
 -- いま見せられる商品があるカテゴリ。上のカテゴリは含めない。
 -- name: ListOpenCategories :many
-SELECT DISTINCT p.category_id FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.published AND p.min_price_yen > 0 AND p.category_id <> '';
+SELECT c.id::text FROM categories c WHERE EXISTS (
+    SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.category_id = c.id::text AND p.published AND p.min_price_yen > 0);
