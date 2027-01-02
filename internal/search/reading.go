@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/ikawaha/kagome-dict/ipa"
@@ -20,10 +21,38 @@ var synonymsFile string
 
 type dictionary struct {
 	*tokenizer.Tokenizer
-	// synonyms は、揃えた言葉か、その読みから、言い換えを引く。
-	synonyms map[string][]string
-	// known は、言い換えの辞書に出てくる、すべての言葉。
+	// builtIn は synonyms.txt の言い換え。groups は、その中身を書いた順に並べたもの。
+	builtIn synonymSet
+	groups  []group
+	// added は、運営が足した言い換え。サービスを動かしたまま入れ替える。
+	added atomic.Pointer[synonymSet]
+}
+
+// group は、言い換えの1つの組。same のどれで探しても、same と narrower の商品が見つかる。
+type group struct{ same, narrower []string }
+
+// synonymSet は、言い換えを引くための表。
+type synonymSet struct {
+	// others は、揃えた言葉か、その読みから、言い換えを引く。
+	others map[string][]string
+	// known は、出てくるすべての言葉。
 	known map[string]bool
+}
+
+// synonymsOf は、揃えた言葉 word の言い換えを返す。
+func (d *dictionary) synonymsOf(word string) []string {
+	return slices.Concat(d.builtIn.others[word], d.added.Load().others[word])
+}
+
+// knows は、揃えた言葉 word が、言い換えに出てくるかを返す。
+func (d *dictionary) knows(word string) bool {
+	return d.builtIn.known[word] || d.added.Load().known[word]
+}
+
+// setAdded は、運営が足した言い換えを groups に入れ替える。
+func (d *dictionary) setAdded(groups []group) {
+	set := d.synonymSet(groups)
+	d.added.Store(&set)
 }
 
 // Load は、辞書を読み込んでおく。1秒近くかかるので、最初の検索を待たせないように起動のときに呼ぶ。
@@ -35,21 +64,18 @@ var words = sync.OnceValue(func() *dictionary {
 	if err != nil {
 		panic(err) // 埋め込んだ辞書が壊れているときだけ起きる
 	}
-	d := &dictionary{Tokenizer: t, known: map[string]bool{}}
-	if d.synonyms, err = d.parseSynonyms(synonymsFile); err != nil {
+	d := &dictionary{Tokenizer: t}
+	if d.groups, err = parseSynonyms(synonymsFile); err != nil {
 		panic(err) // synonyms.txt の書き方が違うときだけ起きる。テストで確かめている
 	}
-	for _, list := range d.synonyms {
-		for _, w := range list {
-			d.known[normalize(w)] = true
-		}
-	}
+	d.builtIn = d.synonymSet(d.groups)
+	d.setAdded(nil)
 	return d
 })
 
 // parseSynonyms は、synonyms.txt を読む。書き方はファイルの先頭にある。
-func (d *dictionary) parseSynonyms(file string) (map[string][]string, error) {
-	res := map[string][]string{}
+func parseSynonyms(file string) ([]group, error) {
+	var res []group
 	for i, line := range strings.Split(file, "\n") {
 		line, _, _ = strings.Cut(line, "#")
 		if strings.TrimSpace(line) == "" {
@@ -60,21 +86,32 @@ func (d *dictionary) parseSynonyms(file string) (map[string][]string, error) {
 		if len(same) == 0 || strings.Contains(right, ">") || narrow && len(narrower) == 0 || !narrow && len(same) < 2 {
 			return nil, fmt.Errorf("search: synonyms.txt の%d行目の書き方が正しくありません", i+1)
 		}
-		for _, w := range same {
-			keys := []string{normalize(w), d.reading(fold(w))}
-			for _, k := range slices.Compact(keys) {
+		res = append(res, group{same, narrower})
+	}
+	return res, nil
+}
+
+func (d *dictionary) synonymSet(groups []group) synonymSet {
+	res := synonymSet{map[string][]string{}, map[string]bool{}}
+	for _, g := range groups {
+		all := slices.Concat(g.same, g.narrower)
+		for _, w := range all {
+			res.known[normalize(w)] = true
+		}
+		for _, w := range g.same {
+			for _, k := range slices.Compact([]string{normalize(w), d.reading(fold(w))}) {
 				if k == "" {
 					continue
 				}
-				for _, other := range slices.Concat(same, narrower) {
+				for _, other := range all {
 					if other != w {
-						res[k] = append(res[k], other)
+						res.others[k] = append(res.others[k], other)
 					}
 				}
 			}
 		}
 	}
-	return res, nil
+	return res
 }
 
 // form は、入れた言葉と同じものを指す、1つの言葉。
@@ -100,7 +137,7 @@ func formsOf(word string) []form {
 		if f.readingOnly {
 			continue
 		}
-		for _, s := range words().synonyms[normalize(f.text)] {
+		for _, s := range words().synonymsOf(normalize(f.text)) {
 			if s = fold(s); !slices.ContainsFunc(res, func(f form) bool { return f.text == s }) {
 				res = append(res, form{text: s})
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/tsutsumi389/nakamise-search/db"
+	"github.com/tsutsumi389/nakamise-search/internal/search"
 )
 
 const (
@@ -39,6 +41,7 @@ type env struct {
 	*testing.T
 	app     *app.App
 	c       searchv1connect.SearchServiceClient
+	url     string
 	sent    int
 	catalog *catalog
 }
@@ -64,6 +67,7 @@ func start(t *testing.T) *env {
 	e.app, url = testkit.Serve(t, db.Migrations(), func(a *app.App) error {
 		return setup(a, 50*time.Millisecond, e.catalog)
 	})
+	e.url = url
 	e.c = searchv1connect.NewSearchServiceClient(http.DefaultClient, url, testkit.As(authn.Principal{Subject: "g", Kind: authn.KindGuest}))
 	return e
 }
@@ -606,4 +610,162 @@ func TestInStock(t *testing.T) {
 	if got := e.search(&searchv1.SearchProductsRequest{InStockOnly: true}).GetTotal(); got != 41 {
 		t.Fatalf("在庫のある商品が %d 件。want 41", got)
 	}
+}
+
+func withOptions(options ...*catalogv1.ProductOption) func(*catalogv1.ProductChanged) {
+	return func(p *catalogv1.ProductChanged) { p.Content.Options = options }
+}
+
+func TestGiftServices(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "うつわ堂"})
+	noshi := &catalogv1.ProductOption{Name: "熨斗", Choices: []*catalogv1.OptionChoice{{Name: "お祝い"}}}
+	engraving := &catalogv1.ProductOption{Name: "名入れ"}
+	both := product("両方の皿", tableware, 1, 1000, withOptions(noshi, engraving))
+	e.publish("a", both)
+	e.publish("a", product("のしの皿", tableware, 1, 1000, withOptions(&catalogv1.ProductOption{Name: "包装", Choices: []*catalogv1.OptionChoice{{Name: "のし付きの包装"}, {Name: "名入れなし"}}})))
+	e.publish("a", product("名入れの皿と書いただけ", tableware, 1, 1000, withOptions(&catalogv1.ProductOption{Name: "たのしい色"})))
+	e.settle()
+	const (
+		E = searchv1.GiftService_GIFT_SERVICE_ENGRAVING
+		N = searchv1.GiftService_GIFT_SERVICE_NOSHI
+	)
+	e.want("のし", &searchv1.SearchProductsRequest{GiftServices: []searchv1.GiftService{N}}, "のしの皿", "両方の皿")
+	e.want("名入れ", &searchv1.SearchProductsRequest{Query: "皿", GiftServices: []searchv1.GiftService{E}}, "両方の皿")
+	e.want("両方", &searchv1.SearchProductsRequest{GiftServices: []searchv1.GiftService{E, N}}, "両方の皿")
+
+	changed := proto.CloneOf(both)
+	changed.Revision, changed.Content.Options = 2, []*catalogv1.ProductOption{noshi}
+	e.publish("a", changed)
+	e.settle()
+	e.want("やめた名入れ", &searchv1.SearchProductsRequest{GiftServices: []searchv1.GiftService{E}})
+
+	_, err := e.c.SearchProducts(t.Context(), connect.NewRequest(&searchv1.SearchProductsRequest{GiftServices: []searchv1.GiftService{9}}))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("知らない値: %v", err)
+	}
+}
+
+func (e *env) words(kind authn.Kind, roles ...string) searchv1connect.WordServiceClient {
+	return searchv1connect.NewWordServiceClient(http.DefaultClient, e.url, testkit.As(authn.Principal{Subject: "s", Kind: kind, Roles: roles}))
+}
+
+func TestSearchedWordsAndSynonyms(t *testing.T) {
+	e := start(t)
+	ctx := t.Context()
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "菓子司"})
+	e.publish("a", product("金平糖", sweets, 1, 500, same))
+	e.publish("a", product("花柄の皿", tableware, 1, 500, same))
+	e.settle()
+	for _, q := range []string{"甘いもの", "甘いもの", "金平糖", "皿　ふわもこ", " ", "090-1234-5678", "a@example.com", "〒123ー4567"} {
+		if _, err := e.c.RecordSearch(ctx, connect.NewRequest(&searchv1.RecordSearchRequest{Query: q})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	staff := e.words(authn.KindStaff, "product_reviewer")
+	list := func(m *searchv1.ListSearchedWordsRequest) []*searchv1.SearchedWord {
+		t.Helper()
+		r, err := staff.ListSearchedWords(ctx, connect.NewRequest(m))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Msg.GetWords()
+	}
+	check := func(w *searchv1.SearchedWord, query string, searches, misses, now int64, missing ...string) {
+		t.Helper()
+		if w.GetQuery() != query || w.GetSearches() != searches || w.GetMisses() != misses || w.GetProductsNow() != now || !slices.Equal(w.GetMissingTerms(), missing) {
+			t.Fatalf("got %v", w)
+		}
+	}
+	all := list(&searchv1.ListSearchedWordsRequest{})
+	if len(all) != 3 {
+		t.Fatalf("got %v", all)
+	}
+	missed := list(&searchv1.ListSearchedWordsRequest{MissedOnly: true, Days: 1})
+	if len(missed) != 2 {
+		t.Fatalf("got %v", missed)
+	}
+	check(missed[0], "甘いもの", 2, 2, 0, "甘いもの")
+	check(missed[1], "皿 ふわもこ", 1, 1, 0, "ふわもこ")
+	if got := missed[0].GetLastSearchedOn(); got != time.Now().In(time.FixedZone("", 9*3600)).Format(time.DateOnly) {
+		t.Fatalf("最後の日: %s", got)
+	}
+	first, err := staff.ListSearchedWords(ctx, connect.NewRequest(&searchv1.ListSearchedWordsRequest{PageSize: 2}))
+	if err != nil || first.Msg.GetNextPageToken() == "" {
+		t.Fatalf("続き: %v %v", first, err)
+	}
+	if rest := list(&searchv1.ListSearchedWordsRequest{PageSize: 2, PageToken: first.Msg.GetNextPageToken()}); len(rest) != 1 {
+		t.Fatalf("続き: %v", rest)
+	}
+
+	// 足すとすぐに見つかり、狭い言葉からは広がらない。
+	made, err := staff.CreateSynonym(ctx, connect.NewRequest(&searchv1.CreateSynonymRequest{Content: &searchv1.SynonymContent{Words: []string{"甘いもの"}, Narrower: []string{"金平糖"}}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.want("足した言い換え", &searchv1.SearchProductsRequest{Query: "甘いもの"}, "金平糖")
+	check(list(&searchv1.ListSearchedWordsRequest{MissedOnly: true})[0], "甘いもの", 2, 2, 1)
+	id := made.Msg.GetSynonym().GetId()
+	if _, err := staff.UpdateSynonym(ctx, connect.NewRequest(&searchv1.UpdateSynonymRequest{Id: id, Content: &searchv1.SynonymContent{Words: []string{"ふわもこ", "花柄"}}})); err != nil {
+		t.Fatal(err)
+	}
+	e.want("直した言い換え", &searchv1.SearchProductsRequest{Query: "皿 ふわもこ"}, "花柄の皿")
+	e.want("直す前の言い換え", &searchv1.SearchProductsRequest{Query: "甘いもの"})
+	r, err := staff.ListSynonyms(ctx, connect.NewRequest(&searchv1.ListSynonymsRequest{}))
+	if err != nil || len(r.Msg.GetSynonyms()) < 50 || r.Msg.GetSynonyms()[0].GetId() != id || !r.Msg.GetSynonyms()[1].GetBuiltIn() {
+		t.Fatalf("一覧: %v", err)
+	}
+	if _, err := staff.DeleteSynonym(ctx, connect.NewRequest(&searchv1.DeleteSynonymRequest{Id: id})); err != nil {
+		t.Fatal(err)
+	}
+	e.want("消した言い換え", &searchv1.SearchProductsRequest{Query: "皿 ふわもこ"})
+	var n int
+	if err := e.app.DB.QueryRow(ctx, `SELECT count(*) FROM kit.audit_log WHERE action LIKE 'synonym.%' AND target = $1`, id).Scan(&n); err != nil || n != 3 {
+		t.Fatalf("操作の記録が %d 件: %v", n, err)
+	}
+
+	// 別の台で足されたものも、読み直して使う。
+	if _, err := e.app.DB.Exec(ctx, `INSERT INTO synonyms (id, words, narrower) VALUES ($1, '{きらきら}', '{金平糖}')`, newID()); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&search.WordHandler{DB: e.app.DB}).Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.want("別の台で足した言い換え", &searchv1.SearchProductsRequest{Query: "きらきら"}, "金平糖")
+
+	// 90日より前の記録は消える。
+	if _, err := e.app.DB.Exec(ctx, `INSERT INTO searched_words VALUES (current_date - 95, '昔の言葉', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	testkit.Eventually(t, "古い記録の削除", func() bool {
+		return e.app.DB.QueryRow(ctx, `SELECT count(*) FROM searched_words WHERE query = '昔の言葉'`).Scan(&n) == nil && n == 0
+	})
+
+	code := func(what string, err error, want connect.Code) {
+		t.Helper()
+		if connect.CodeOf(err) != want {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	for what, c := range map[string]*searchv1.SynonymContent{
+		"1つだけ": {Words: []string{"皿"}}, "空白": {Words: []string{"藍 皿", "青皿"}}, "重なり": {Words: []string{"カゴ", "かご"}}, "長すぎ": {Words: []string{"皿", strings.Repeat("あ", 31)}}, "空": {Narrower: []string{"皿"}},
+	} {
+		_, err := staff.CreateSynonym(ctx, connect.NewRequest(&searchv1.CreateSynonymRequest{Content: c}))
+		code(what, err, connect.CodeInvalidArgument)
+	}
+	_, err = staff.DeleteSynonym(ctx, connect.NewRequest(&searchv1.DeleteSynonymRequest{Id: id}))
+	code("もうない言い換え", err, connect.CodeNotFound)
+	for _, other := range []searchv1connect.WordServiceClient{e.words(authn.KindSeller), e.words(authn.KindGuest), e.words(authn.KindStaff, "support")} {
+		_, err = other.ListSearchedWords(ctx, connect.NewRequest(&searchv1.ListSearchedWordsRequest{}))
+		code("権限", err, connect.CodePermissionDenied)
+		_, err = other.ListSynonyms(ctx, connect.NewRequest(&searchv1.ListSynonymsRequest{}))
+		code("権限", err, connect.CodePermissionDenied)
+		_, err = other.CreateSynonym(ctx, connect.NewRequest(&searchv1.CreateSynonymRequest{}))
+		code("権限", err, connect.CodePermissionDenied)
+		_, err = other.DeleteSynonym(ctx, connect.NewRequest(&searchv1.DeleteSynonymRequest{Id: id}))
+		code("権限", err, connect.CodePermissionDenied)
+	}
+	seller := searchv1connect.NewSearchServiceClient(http.DefaultClient, e.url, testkit.As(authn.Principal{Subject: "x", Kind: authn.KindSeller}))
+	_, err = seller.RecordSearch(ctx, connect.NewRequest(&searchv1.RecordSearchRequest{Query: "皿"}))
+	code("お客さま以外の記録", err, connect.CodePermissionDenied)
 }

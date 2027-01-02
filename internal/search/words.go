@@ -93,7 +93,7 @@ func splitTerms(terms []string) []string {
 
 // partsOf は、「藍の皿」を「藍」と「皿」に分ける。分けられないか、分けると関係のない商品が出るものは nil を返す。
 func partsOf(term string) []string {
-	if len(words().synonyms[normalize(term)]) > 0 {
+	if len(words().synonymsOf(normalize(term))) > 0 {
 		return nil // 辞書にある言葉は、そのままで意味が決まっている
 	}
 	var res []string
@@ -113,7 +113,7 @@ func partsOf(term string) []string {
 }
 
 // isClear は、それだけで探しても、関係のない商品が出にくい言葉かを返す。1文字の言葉は、辞書にあるものだけを認める。
-func isClear(word string) bool { return len([]rune(word)) > 1 || words().known[normalize(word)] }
+func isClear(word string) bool { return len([]rune(word)) > 1 || words().knows(normalize(word)) }
 
 // vocabulary は、names に出てくる言葉と、その読みを返す。
 func vocabulary(productID string, names []string) store.AddWordsParams {

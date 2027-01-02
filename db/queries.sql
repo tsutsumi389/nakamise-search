@@ -62,7 +62,7 @@ SELECT id FROM products ORDER BY id;
 SELECT id FROM products WHERE text_version < sqlc.arg(version) ORDER BY id LIMIT sqlc.arg(max_rows);
 
 -- name: SetText :exec
-UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector(sqlc.arg(tokens)::text[]), text_version = $4 WHERE id = $1;
+UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector(sqlc.arg(tokens)::text[]), text_version = $4, gift_services = sqlc.arg(gift_services)::text[] WHERE id = $1;
 
 -- name: DeleteWords :exec
 DELETE FROM words WHERE product_id = $1;
@@ -172,6 +172,7 @@ WITH liked AS (
             AND (sqlc.arg(shop_id)::text = '' OR c.shop_id = sqlc.arg(shop_id))
             AND c.max_price_yen >= sqlc.arg(min_price) AND (sqlc.arg(max_price)::bigint = 0 OR c.min_price_yen <= sqlc.arg(max_price))
             AND (NOT sqlc.arg(in_stock_only)::boolean OR c.in_stock)
+            AND c.gift_services @> coalesce(sqlc.arg(gift_services)::text[], '{}')
         OFFSET 0
     ) AS p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
         LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
@@ -286,3 +287,40 @@ SELECT s.shop_id, s.name FROM shops s WHERE s.active AND EXISTS (SELECT FROM pro
 -- name: ListOpenCategories :many
 SELECT c.id::text FROM categories c WHERE EXISTS (
     SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.category_id = c.id::text AND p.published AND p.min_price_yen > 0);
+
+-- 1日に残す言葉の種類は max_words までにし、でたらめな言葉を送られても増え続けないようにする。
+-- name: CountSearchedWord :exec
+INSERT INTO searched_words (day, query, searches, misses)
+SELECT sqlc.arg(day)::date, sqlc.arg(query)::text, 1, sqlc.arg(misses)::bigint
+WHERE (SELECT count(*) FROM searched_words w WHERE w.day = sqlc.arg(day)::date) < sqlc.arg(max_words)::bigint
+    OR EXISTS (SELECT FROM searched_words w WHERE w.day = sqlc.arg(day)::date AND w.query = sqlc.arg(query)::text)
+ON CONFLICT (day, query) DO UPDATE SET searches = searched_words.searches + 1, misses = searched_words.misses + excluded.misses;
+
+-- name: DeleteOldSearchedWords :exec
+DELETE FROM searched_words WHERE day < $1;
+
+-- name: ListSearchedWords :many
+SELECT query, sum(searches)::bigint AS searches, sum(misses)::bigint AS misses, max(day)::date AS last_day
+FROM searched_words WHERE day >= sqlc.arg(since)::date
+GROUP BY query HAVING NOT sqlc.arg(missed_only)::boolean OR sum(misses) > 0
+ORDER BY CASE WHEN sqlc.arg(missed_only)::boolean THEN sum(misses) END DESC, sum(searches) DESC, query
+LIMIT sqlc.arg(max_rows) OFFSET sqlc.arg(skip);
+
+-- name: ListSynonyms :many
+SELECT * FROM synonyms ORDER BY id DESC;
+
+-- 上限を超えて足さないように、足す処理を1つずつ行う。
+-- name: LockSynonyms :exec
+SELECT pg_advisory_xact_lock(hashtextextended('search.synonyms', 0));
+
+-- name: CountSynonyms :one
+SELECT count(*) FROM synonyms;
+
+-- name: AddSynonym :one
+INSERT INTO synonyms (id, words, narrower) VALUES ($1, $2, $3) RETURNING *;
+
+-- name: UpdateSynonym :one
+UPDATE synonyms SET words = $2, narrower = $3, updated_at = now() WHERE id = $1 RETURNING *;
+
+-- name: DeleteSynonym :one
+DELETE FROM synonyms WHERE id = $1 RETURNING *;

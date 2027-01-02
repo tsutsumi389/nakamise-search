@@ -44,9 +44,8 @@ func TestReadingKeys(t *testing.T) {
 }
 
 func TestSynonyms(t *testing.T) {
-	d := words()
 	for _, bad := range []string{"皿", "皿 >", "> 皿", "菓子 > 飴 > 餅"} {
-		if _, err := d.parseSynonyms(bad); err == nil {
+		if _, err := parseSynonyms(bad); err == nil {
 			t.Errorf("%q: 誤りになりません", bad)
 		}
 	}
