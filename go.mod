@@ -7,7 +7,7 @@ require (
 	github.com/ikawaha/kagome-dict/ipa v1.2.7
 	github.com/ikawaha/kagome/v2 v2.11.1
 	github.com/jackc/pgx/v5 v5.14.1
-	github.com/tsutsumi389/nakamise-contracts v0.0.0-20270102021935-e20995ae3caa
+	github.com/tsutsumi389/nakamise-contracts v0.0.0-20270102033910-b510c6892bb1
 	github.com/tsutsumi389/nakamise-service-kit v0.0.0-20261230071810-10acf7ca96f3
 	golang.org/x/text v0.45.0
 	google.golang.org/protobuf v1.36.12

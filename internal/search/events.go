@@ -19,10 +19,10 @@ import (
 // 届く順番が前後しても、番号の大きいほうだけが残る。
 func Subscribe(s *event.Subscriber) {
 	event.On(s, func(ctx context.Context, tx pgx.Tx, m event.Meta, e *catalogv1.ProductChanged) error {
-		return saveProduct(ctx, store.New(tx), m.ShopID, e)
+		return saveProduct(ctx, store.New(tx), m, e)
 	})
-	event.On(s, func(ctx context.Context, tx pgx.Tx, _ event.Meta, e *inventoryv1.StockChanged) error {
-		return saveStock(ctx, store.New(tx), e)
+	event.On(s, func(ctx context.Context, tx pgx.Tx, m event.Meta, e *inventoryv1.StockChanged) error {
+		return saveStock(ctx, store.New(tx), m, e)
 	})
 	event.On(s, func(ctx context.Context, tx pgx.Tx, _ event.Meta, e *supportv1.ProductRatingChanged) error {
 		return store.New(tx).SetRating(ctx, store.SetRatingParams{ProductID: e.GetProductId(), Revision: e.GetRevision(), ReviewCount: e.GetReviewCount(), RatingSum: e.GetRatingSum()})
@@ -61,7 +61,7 @@ func Subscribe(s *event.Subscriber) {
 	})
 }
 
-func saveStock(ctx context.Context, q *store.Queries, e *inventoryv1.StockChanged) error {
+func saveStock(ctx context.Context, q *store.Queries, m event.Meta, e *inventoryv1.StockChanged) error {
 	if err := q.LockSku(ctx, e.GetSkuId()); err != nil {
 		return err
 	}
@@ -77,18 +77,18 @@ func saveStock(ctx context.Context, q *store.Queries, e *inventoryv1.StockChange
 		if _, err := q.LockProduct(ctx, id); err != nil {
 			return err
 		}
-		if err := q.RefreshInStock(ctx, id); err != nil {
+		if err := q.RefreshInStock(ctx, store.RefreshInStockParams{ID: id, ChangedAt: m.OccurredAt}); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalogv1.ProductChanged) error {
+func saveProduct(ctx context.Context, q *store.Queries, m event.Meta, e *catalogv1.ProductChanged) error {
 	c := e.GetContent()
 	p := store.SaveProductParams{
-		ID: e.GetProductId(), ShopID: shopID, Revision: e.GetRevision(), Published: e.GetStatus() == catalogv1.ProductStatus_PRODUCT_STATUS_PUBLISHED,
-		Name: c.GetName(), Description: c.GetDescription(), CategoryID: c.GetCategoryId(), OptionNames: optionNames(c.GetOptions()),
+		ID: e.GetProductId(), ShopID: m.ShopID, Revision: e.GetRevision(), Published: e.GetStatus() == catalogv1.ProductStatus_PRODUCT_STATUS_PUBLISHED,
+		Name: c.GetName(), Description: c.GetDescription(), CategoryID: c.GetCategoryId(), OptionNames: optionNames(c.GetOptions()), UpdatedAt: m.OccurredAt,
 	}
 	if urls := c.GetImageUrls(); len(urls) > 0 {
 		p.ImageUrl = urls[0]
@@ -122,7 +122,7 @@ func saveProduct(ctx context.Context, q *store.Queries, shopID string, e *catalo
 			return err
 		}
 	}
-	if err := q.RefreshInStock(ctx, p.ID); err != nil {
+	if err := q.RefreshInStock(ctx, store.RefreshInStockParams{ID: p.ID, ChangedAt: m.OccurredAt}); err != nil {
 		return err
 	}
 	return index(ctx, q, p.ID)

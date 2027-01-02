@@ -22,11 +22,11 @@ ON CONFLICT (id) DO UPDATE SET name = excluded.name, parent_id = excluded.parent
 WHERE categories.name <> excluded.name OR categories.parent_id <> excluded.parent_id;
 
 -- name: SaveProduct :execrows
-INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen, option_names)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, sqlc.arg(option_names)::text[])
+INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen, option_names, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, sqlc.arg(option_names)::text[], sqlc.arg(updated_at)::timestamptz)
 ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = excluded.published, name = excluded.name, description = excluded.description,
     category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen,
-    option_names = excluded.option_names
+    option_names = excluded.option_names, updated_at = greatest(products.updated_at, excluded.updated_at)
 WHERE products.revision < excluded.revision;
 
 -- name: SaveSku :exec
@@ -91,9 +91,9 @@ SELECT product_id FROM skus WHERE id = $1;
 
 -- 買えるSKUが1つでもあるかを、商品に写す。先に LockProduct で占有しておく。
 -- name: RefreshInStock :exec
-UPDATE products p SET in_stock = t.in_stock
-FROM (SELECT EXISTS (SELECT FROM skus k JOIN stocks s ON s.sku_id = k.id WHERE k.product_id = $1 AND k.active AND s.available > 0) AS in_stock) AS t
-WHERE p.id = $1 AND p.in_stock <> t.in_stock;
+UPDATE products p SET in_stock = t.in_stock, updated_at = greatest(p.updated_at, sqlc.arg(changed_at)::timestamptz)
+FROM (SELECT EXISTS (SELECT FROM skus k JOIN stocks s ON s.sku_id = k.id WHERE k.product_id = sqlc.arg(id) AND k.active AND s.available > 0) AS in_stock) AS t
+WHERE p.id = sqlc.arg(id) AND p.in_stock <> t.in_stock;
 
 -- name: SetRating :exec
 INSERT INTO ratings (product_id, revision, review_count, rating_sum) VALUES ($1, $2, $3, $4)
@@ -287,6 +287,16 @@ SELECT s.shop_id, s.name FROM shops s WHERE s.active AND EXISTS (SELECT FROM pro
 -- name: ListOpenCategories :many
 SELECT c.id::text FROM categories c WHERE EXISTS (
     SELECT FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.category_id = c.id::text AND p.published AND p.min_price_yen > 0);
+
+-- サイトマップに載せる商品を page_size 件ずつに分けたときの、それぞれの先頭の商品。
+-- name: ListSitemapStarts :many
+SELECT t.id FROM (
+    SELECT p.id, row_number() OVER (ORDER BY p.id) AS place FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.published AND p.min_price_yen > 0
+) AS t WHERE (t.place - 1) % sqlc.arg(page_size)::bigint = 0 ORDER BY t.id;
+
+-- name: ListSitemapProducts :many
+SELECT p.id, p.image_url, p.updated_at FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND p.min_price_yen > 0 AND p.id >= sqlc.arg(first_id) ORDER BY p.id LIMIT sqlc.arg(max_rows);
 
 -- 1日に残す言葉の種類は max_words までにし、でたらめな言葉を送られても増え続けないようにする。
 -- name: CountSearchedWord :exec
