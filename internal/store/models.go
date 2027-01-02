@@ -31,9 +31,9 @@ type Product struct {
 	NameText    string
 	FullText    string
 	Tokens      any
-	NameTokens  any
 	TextVersion int64
 	OptionNames []string
+	InStock     bool
 }
 
 type Purchase struct {

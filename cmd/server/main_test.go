@@ -563,3 +563,47 @@ func TestSearchForEachPerson(t *testing.T) {
 	}
 	e.want("なくなった商品だけ", &searchv1.SearchProductsRequest{Query: "箱", LikedProductIds: []string{newID()}}, "箱")
 }
+
+// 在庫と商品の知らせがどの順で、同時に届いても、買えるかどうかが正しく写る。
+func TestInStock(t *testing.T) {
+	e := start(t)
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "うつわ堂"})
+	stock := func(s *catalogv1.Sku, available, revision int64) {
+		e.publish("a", &inventoryv1.StockChanged{SkuId: s.GetId(), Available: available, Revision: revision})
+	}
+	two := func(p *catalogv1.ProductChanged) {
+		p.Skus = append(p.Skus, &catalogv1.Sku{Id: newID(), PriceYen: 1000, Active: true})
+	}
+	check := func(what string, want ...string) {
+		e.Helper()
+		e.settle()
+		e.want(what, &searchv1.SearchProductsRequest{InStockOnly: true}, want...)
+	}
+
+	plate, cup := product("皿", tableware, 1, 1000, two), product("湯のみ", cups, 1, 1000, two)
+	stock(plate.GetSkus()[1], 2, 1) // 商品より先
+	e.publish("a", plate)
+	e.publish("a", cup)
+	stock(cup.GetSkus()[0], 1, 1)
+	check("どちらが先でも", "湯のみ", "皿")
+	stock(cup.GetSkus()[0], 0, 2)
+	check("売り切れ", "皿")
+	stock(cup.GetSkus()[1], 5, 1)
+	check("別の種類の入荷", "湯のみ", "皿")
+	ended := proto.CloneOf(plate)
+	ended.Revision, ended.Skus[1].Active = 2, false
+	e.publish("a", ended)
+	check("在庫のある種類の販売終了", "湯のみ")
+
+	for range 40 {
+		p := product("豆皿", tableware, 1, 1000, two)
+		stock(p.GetSkus()[0], 1, 1)
+		e.publish("a", p)
+		stock(p.GetSkus()[1], 1, 1)
+		stock(p.GetSkus()[0], 0, 2)
+	}
+	e.settle()
+	if got := e.search(&searchv1.SearchProductsRequest{InStockOnly: true}).GetTotal(); got != 41 {
+		t.Fatalf("在庫のある商品が %d 件。want 41", got)
+	}
+}

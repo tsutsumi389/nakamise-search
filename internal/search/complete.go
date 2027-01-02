@@ -42,15 +42,13 @@ func (h *Handler) SuggestSearch(ctx context.Context, req *connect.Request[search
 		}
 		// 入力した文字のままで見つからなければ、いちばん上の候補の商品を見せる。
 		for _, query := range append([]string{strings.Join(terms, " ")}, res.GetQueries()...) {
-			rows, err := q.SearchProducts(ctx, conditionOf(query).search(store.SearchProductsParams{Sort: "relevance", MaxRows: maxProducts}))
+			r, err := search(ctx, q, conditionOf(query), store.SearchProductsParams{Sort: "relevance", MaxRows: maxProducts})
 			if err != nil {
 				return err
 			}
-			for _, r := range rows {
-				res.Products = append(res.Products, toProto(store.ListRelatedProductsRow(r)))
-			}
-			if len(rows) > 0 {
-				break
+			if len(r.ProductIds) > 0 {
+				res.Products, err = hitsOf(ctx, q, r.ProductIds)
+				return err
 			}
 		}
 		return nil
