@@ -69,6 +69,10 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	if m.GetMinPriceYen() < 0 || m.GetMaxPriceYen() < 0 || m.GetMinRatingX10() < 0 || m.GetMinRatingX10() > 50 {
 		return nil, invalid("絞り込みの値が正しくありません")
 	}
+	gifts, err := giftNames(m.GetGiftServices())
+	if err != nil {
+		return nil, err
+	}
 	liked := m.GetLikedProductIds()
 	if err := checkIDs("liked_product_ids", liked, maxSeeds); err != nil {
 		return nil, err
@@ -79,7 +83,8 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	}
 	size = min(size, maxPageSize)
 
-	c := conditionOf(m.GetQuery())
+	terms := termsOf(m.GetQuery())
+	c := conditionFor(terms)
 	sort, ok := sorts[m.GetSort()]
 	if !ok {
 		sort = "newest"
@@ -105,22 +110,15 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 	if c.query != "" {
 		tx = wordTx
 	}
-	err := pgx.BeginTxFunc(ctx, h.DB, tx, func(tx pgx.Tx) (err error) {
+	err = pgx.BeginTxFunc(ctx, h.DB, tx, func(tx pgx.Tx) (err error) {
 		q := store.New(tx)
-		terms := termsOf(m.GetQuery())
-		// 絞り込みを変えるたびに探し方が変わらないよう、分けるかどうかは、絞り込む前の数で決める。
-		if parts := splitTerms(terms); parts != nil {
-			n, err := countMatches(ctx, q, c, m.GetShopId(), fewMatches)
-			if err != nil {
-				return err
-			}
-			if n < fewMatches {
-				c, terms = conditionFor(parts), parts
-			}
+		if terms, err = chooseTerms(ctx, q, terms, m.GetShopId()); err != nil {
+			return err
 		}
+		c = conditionFor(terms)
 		params := store.SearchProductsParams{
 			ByCategory: under != nil, CategoryIds: under, ShopID: m.GetShopId(), MinPrice: m.GetMinPriceYen(), MaxPrice: m.GetMaxPriceYen(),
-			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip), LikedIds: liked,
+			MinRating: int64(m.GetMinRatingX10()), InStockOnly: m.GetInStockOnly(), GiftServices: gifts, Sort: sort, MaxRows: int32(size + 1), Skip: int32(skip), LikedIds: liked,
 		}
 		if found, err = search(ctx, q, c, params); err != nil {
 			return err
@@ -154,6 +152,20 @@ func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searc
 		}
 	}
 	return connect.NewResponse(res), nil
+}
+
+// chooseTerms は、続けて書いた言葉を、そのままで見つかる商品が少なければ、分けた言葉にする。
+// 絞り込みを変えるたびに探し方が変わらないよう、絞り込む前の数で決める。
+func chooseTerms(ctx context.Context, q *store.Queries, terms []string, shopID string) ([]string, error) {
+	parts := splitTerms(terms)
+	if parts == nil {
+		return terms, nil
+	}
+	n, err := countMatches(ctx, q, conditionFor(terms), shopID, fewMatches)
+	if err != nil || n >= fewMatches {
+		return terms, err
+	}
+	return parts, nil
 }
 
 func (h *Handler) ListRelatedProducts(ctx context.Context, req *connect.Request[searchv1.ListRelatedProductsRequest]) (*connect.Response[searchv1.ListRelatedProductsResponse], error) {

@@ -41,7 +41,7 @@ func (r *Refresher) Run(ctx context.Context) error {
 		for _, step := range []struct {
 			what string
 			do   func(context.Context) error
-		}{{"探すための文", r.texts}, {"カテゴリ", r.categories}, {"種類と選択肢の名前", r.names}, {"人気", r.popularity}} {
+		}{{"探すための文", r.texts}, {"カテゴリ", r.categories}, {"種類と選択肢の名前", r.names}, {"人気", r.popularity}, {"探された言葉の記録", r.searchedWords}} {
 			if err := step.do(ctx); err != nil && ctx.Err() == nil {
 				r.Log.WarnContext(ctx, step.what+"を新しくできませんでした。後でやり直します", "error", err)
 			}
@@ -144,4 +144,8 @@ func (r *Refresher) popularity(ctx context.Context) error {
 		return err
 	}
 	return q.RefreshPopularity(ctx, time.Now().Add(-popularFor))
+}
+
+func (r *Refresher) searchedWords(ctx context.Context) error {
+	return store.New(r.DB).DeleteOldSearchedWords(ctx, dayBefore(time.Now(), maxWordDays-1))
 }

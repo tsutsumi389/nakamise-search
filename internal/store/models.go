@@ -17,23 +17,24 @@ type Category struct {
 }
 
 type Product struct {
-	ID          string
-	ShopID      string
-	Revision    int64
-	Published   bool
-	Name        string
-	Description string
-	CategoryID  string
-	ImageUrl    string
-	MinPriceYen int64
-	MaxPriceYen int64
-	Popularity  int64
-	NameText    string
-	FullText    string
-	Tokens      any
-	TextVersion int64
-	OptionNames []string
-	InStock     bool
+	ID           string
+	ShopID       string
+	Revision     int64
+	Published    bool
+	Name         string
+	Description  string
+	CategoryID   string
+	ImageUrl     string
+	MinPriceYen  int64
+	MaxPriceYen  int64
+	Popularity   int64
+	NameText     string
+	FullText     string
+	Tokens       any
+	TextVersion  int64
+	OptionNames  []string
+	InStock      bool
+	GiftServices []string
 }
 
 type Purchase struct {
@@ -48,6 +49,13 @@ type Rating struct {
 	Revision    int64
 	ReviewCount int64
 	RatingSum   int64
+}
+
+type SearchedWord struct {
+	Day      pgtype.Date
+	Query    string
+	Searches int64
+	Misses   int64
 }
 
 type Shop struct {
@@ -69,6 +77,13 @@ type Stock struct {
 	SkuID     string
 	Available int64
 	Revision  int64
+}
+
+type Synonym struct {
+	ID        string
+	Words     []string
+	Narrower  []string
+	UpdatedAt time.Time
 }
 
 type Word struct {

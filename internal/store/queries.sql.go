@@ -8,6 +8,8 @@ package store
 import (
 	"context"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const addPurchase = `-- name: AddPurchase :exec
@@ -30,6 +32,28 @@ func (q *Queries) AddPurchase(ctx context.Context, arg AddPurchaseParams) error 
 		arg.BoughtAt,
 	)
 	return err
+}
+
+const addSynonym = `-- name: AddSynonym :one
+INSERT INTO synonyms (id, words, narrower) VALUES ($1, $2, $3) RETURNING id, words, narrower, updated_at
+`
+
+type AddSynonymParams struct {
+	ID       string
+	Words    []string
+	Narrower []string
+}
+
+func (q *Queries) AddSynonym(ctx context.Context, arg AddSynonymParams) (Synonym, error) {
+	row := q.db.QueryRow(ctx, addSynonym, arg.ID, arg.Words, arg.Narrower)
+	var i Synonym
+	err := row.Scan(
+		&i.ID,
+		&i.Words,
+		&i.Narrower,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const addWords = `-- name: AddWords :exec
@@ -55,7 +79,7 @@ WITH other_hits AS MATERIALIZED (
 )
 SELECT count(*) FROM (
     SELECT FROM (
-        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock FROM products c
+        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock, c.gift_services FROM products c
         WHERE c.published AND c.min_price_yen > 0 AND ($2::text = '' OR c.shop_id = $2)
             AND ($3::text = '' OR c.tokens @@ $3::text::tsquery)
         OFFSET 0
@@ -91,6 +115,43 @@ func (q *Queries) CountMatches(ctx context.Context, arg CountMatchesParams) (int
 	return count, err
 }
 
+const countSearchedWord = `-- name: CountSearchedWord :exec
+INSERT INTO searched_words (day, query, searches, misses)
+SELECT $1::date, $2::text, 1, $3::bigint
+WHERE (SELECT count(*) FROM searched_words w WHERE w.day = $1::date) < $4::bigint
+    OR EXISTS (SELECT FROM searched_words w WHERE w.day = $1::date AND w.query = $2::text)
+ON CONFLICT (day, query) DO UPDATE SET searches = searched_words.searches + 1, misses = searched_words.misses + excluded.misses
+`
+
+type CountSearchedWordParams struct {
+	Day      pgtype.Date
+	Query    string
+	Misses   int64
+	MaxWords int64
+}
+
+// 1日に残す言葉の種類は max_words までにし、でたらめな言葉を送られても増え続けないようにする。
+func (q *Queries) CountSearchedWord(ctx context.Context, arg CountSearchedWordParams) error {
+	_, err := q.db.Exec(ctx, countSearchedWord,
+		arg.Day,
+		arg.Query,
+		arg.Misses,
+		arg.MaxWords,
+	)
+	return err
+}
+
+const countSynonyms = `-- name: CountSynonyms :one
+SELECT count(*) FROM synonyms
+`
+
+func (q *Queries) CountSynonyms(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, countSynonyms)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteOldPurchases = `-- name: DeleteOldPurchases :exec
 DELETE FROM purchases WHERE bought_at < $1
 `
@@ -98,6 +159,31 @@ DELETE FROM purchases WHERE bought_at < $1
 func (q *Queries) DeleteOldPurchases(ctx context.Context, boughtAt time.Time) error {
 	_, err := q.db.Exec(ctx, deleteOldPurchases, boughtAt)
 	return err
+}
+
+const deleteOldSearchedWords = `-- name: DeleteOldSearchedWords :exec
+DELETE FROM searched_words WHERE day < $1
+`
+
+func (q *Queries) DeleteOldSearchedWords(ctx context.Context, day pgtype.Date) error {
+	_, err := q.db.Exec(ctx, deleteOldSearchedWords, day)
+	return err
+}
+
+const deleteSynonym = `-- name: DeleteSynonym :one
+DELETE FROM synonyms WHERE id = $1 RETURNING id, words, narrower, updated_at
+`
+
+func (q *Queries) DeleteSynonym(ctx context.Context, id string) (Synonym, error) {
+	row := q.db.QueryRow(ctx, deleteSynonym, id)
+	var i Synonym
+	err := row.Scan(
+		&i.ID,
+		&i.Words,
+		&i.Narrower,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const deleteWords = `-- name: DeleteWords :exec
@@ -592,6 +678,58 @@ func (q *Queries) ListRelatedProducts(ctx context.Context, arg ListRelatedProduc
 	return items, nil
 }
 
+const listSearchedWords = `-- name: ListSearchedWords :many
+SELECT query, sum(searches)::bigint AS searches, sum(misses)::bigint AS misses, max(day)::date AS last_day
+FROM searched_words WHERE day >= $1::date
+GROUP BY query HAVING NOT $2::boolean OR sum(misses) > 0
+ORDER BY CASE WHEN $2::boolean THEN sum(misses) END DESC, sum(searches) DESC, query
+LIMIT $3 OFFSET $4
+`
+
+type ListSearchedWordsParams struct {
+	Since      pgtype.Date
+	MissedOnly bool
+	MaxRows    int32
+	Skip       int32
+}
+
+type ListSearchedWordsRow struct {
+	Query    string
+	Searches int64
+	Misses   int64
+	LastDay  pgtype.Date
+}
+
+func (q *Queries) ListSearchedWords(ctx context.Context, arg ListSearchedWordsParams) ([]ListSearchedWordsRow, error) {
+	rows, err := q.db.Query(ctx, listSearchedWords,
+		arg.Since,
+		arg.MissedOnly,
+		arg.MaxRows,
+		arg.Skip,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSearchedWordsRow
+	for rows.Next() {
+		var i ListSearchedWordsRow
+		if err := rows.Scan(
+			&i.Query,
+			&i.Searches,
+			&i.Misses,
+			&i.LastDay,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listShopProducts = `-- name: ListShopProducts :many
 SELECT id FROM products WHERE shop_id = $1 ORDER BY id
 `
@@ -633,6 +771,35 @@ func (q *Queries) ListSkuNames(ctx context.Context, productID string) ([]string,
 			return nil, err
 		}
 		items = append(items, name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSynonyms = `-- name: ListSynonyms :many
+SELECT id, words, narrower, updated_at FROM synonyms ORDER BY id DESC
+`
+
+func (q *Queries) ListSynonyms(ctx context.Context) ([]Synonym, error) {
+	rows, err := q.db.Query(ctx, listSynonyms)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []Synonym
+	for rows.Next() {
+		var i Synonym
+		if err := rows.Scan(
+			&i.ID,
+			&i.Words,
+			&i.Narrower,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -758,6 +925,16 @@ SELECT pg_advisory_xact_lock(hashtextextended('search.sku.' || $1::text, 0))
 // 止め合わないように、商品を占有する前に、IDの順に呼ぶ。
 func (q *Queries) LockSku(ctx context.Context, skuID string) error {
 	_, err := q.db.Exec(ctx, lockSku, skuID)
+	return err
+}
+
+const lockSynonyms = `-- name: LockSynonyms :exec
+SELECT pg_advisory_xact_lock(hashtextextended('search.synonyms', 0))
+`
+
+// 上限を超えて足さないように、足す処理を1つずつ行う。
+func (q *Queries) LockSynonyms(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, lockSynonyms)
 	return err
 }
 
@@ -894,26 +1071,27 @@ WITH liked AS (
             ELSE 0 END::float8 AS key2
     FROM (
         -- OFFSET 0 は、ほかの表とつなぐ都合で、索引の代わりに tokens を1件ずつ読む計画が選ばれるのを防ぐ。
-        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock FROM products c
+        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock, c.gift_services FROM products c
         WHERE c.published AND c.min_price_yen > 0
             AND ($6::text = '' OR c.tokens @@ $6::text::tsquery)
             AND ($7::text = '' OR c.shop_id = $7)
             AND c.max_price_yen >= $8 AND ($9::bigint = 0 OR c.min_price_yen <= $9)
             AND (NOT $10::boolean OR c.in_stock)
+            AND c.gift_services @> coalesce($11::text[], '{}')
         OFFSET 0
     ) AS p JOIN shops s ON s.shop_id = p.shop_id AND s.active LEFT JOIN ratings r ON r.product_id = p.id AND r.review_count > 0
         LEFT JOIN liked_categories lc ON lc.category_id = p.category_id LEFT JOIN liked_shops ls ON ls.shop_id = p.shop_id LEFT JOIN together g ON g.product_id = p.id
         LEFT JOIN other_hits oh ON oh.id = p.id LEFT JOIN name_hits nh ON nh.id = p.id
-    WHERE (NOT $11::boolean OR NOT EXISTS (
+    WHERE (NOT $12::boolean OR NOT EXISTS (
             SELECT FROM unnest($5::text[]) WITH ORDINALITY AS t(term, place)
             WHERE length(t.term) > 2 AND strpos(p.name_text, t.term) = 0 AND (t.place = ANY(oh.places)) IS NOT TRUE AND strpos(p.full_text, t.term) = 0))
-        AND ($12::bigint = 0 OR r.rating_sum * 10 >= $12 * r.review_count)
+        AND ($13::bigint = 0 OR r.rating_sum * 10 >= $13 * r.review_count)
 ), counts AS (
     SELECT category_id, count(*) AS products FROM hits GROUP BY category_id
 )
 SELECT ARRAY(
-        SELECT h.id FROM hits h WHERE NOT $13::boolean OR h.category_id = ANY($14::text[])
-        ORDER BY h.key1 DESC, h.key2 DESC, h.id DESC LIMIT $15 OFFSET $16
+        SELECT h.id FROM hits h WHERE NOT $14::boolean OR h.category_id = ANY($15::text[])
+        ORDER BY h.key1 DESC, h.key2 DESC, h.id DESC LIMIT $16 OFFSET $17
     )::uuid[] AS product_ids,
     ARRAY(SELECT category_id FROM counts ORDER BY category_id)::text[] AS category_ids,
     ARRAY(SELECT products FROM counts ORDER BY category_id)::bigint[] AS category_counts
@@ -930,6 +1108,7 @@ type SearchProductsParams struct {
 	MinPrice     int64
 	MaxPrice     int64
 	InStockOnly  bool
+	GiftServices []string
 	HasLongTerm  bool
 	MinRating    int64
 	ByCategory   bool
@@ -967,6 +1146,7 @@ func (q *Queries) SearchProducts(ctx context.Context, arg SearchProductsParams) 
 		arg.MinPrice,
 		arg.MaxPrice,
 		arg.InStockOnly,
+		arg.GiftServices,
 		arg.HasLongTerm,
 		arg.MinRating,
 		arg.ByCategory,
@@ -1074,15 +1254,16 @@ func (q *Queries) SetStock(ctx context.Context, arg SetStockParams) error {
 }
 
 const setText = `-- name: SetText :exec
-UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector($5::text[]), text_version = $4 WHERE id = $1
+UPDATE products SET name_text = $2, full_text = $3, tokens = array_to_tsvector($5::text[]), text_version = $4, gift_services = $6::text[] WHERE id = $1
 `
 
 type SetTextParams struct {
-	ID          string
-	NameText    string
-	FullText    string
-	TextVersion int64
-	Tokens      []string
+	ID           string
+	NameText     string
+	FullText     string
+	TextVersion  int64
+	Tokens       []string
+	GiftServices []string
 }
 
 func (q *Queries) SetText(ctx context.Context, arg SetTextParams) error {
@@ -1092,6 +1273,29 @@ func (q *Queries) SetText(ctx context.Context, arg SetTextParams) error {
 		arg.FullText,
 		arg.TextVersion,
 		arg.Tokens,
+		arg.GiftServices,
 	)
 	return err
+}
+
+const updateSynonym = `-- name: UpdateSynonym :one
+UPDATE synonyms SET words = $2, narrower = $3, updated_at = now() WHERE id = $1 RETURNING id, words, narrower, updated_at
+`
+
+type UpdateSynonymParams struct {
+	ID       string
+	Words    []string
+	Narrower []string
+}
+
+func (q *Queries) UpdateSynonym(ctx context.Context, arg UpdateSynonymParams) (Synonym, error) {
+	row := q.db.QueryRow(ctx, updateSynonym, arg.ID, arg.Words, arg.Narrower)
+	var i Synonym
+	err := row.Scan(
+		&i.ID,
+		&i.Words,
+		&i.Narrower,
+		&i.UpdatedAt,
+	)
+	return i, err
 }

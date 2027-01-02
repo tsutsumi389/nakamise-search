@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -16,6 +17,9 @@ import (
 	"github.com/tsutsumi389/nakamise-search/db"
 	"github.com/tsutsumi389/nakamise-search/internal/search"
 )
+
+// synonymInterval は、ほかの台で足された言い換えを読み直す間隔。
+const synonymInterval = 30 * time.Second
 
 func main() {
 	app.Main("search", db.Migrations(), func(a *app.App) error {
@@ -42,6 +46,11 @@ func setup(a *app.App, interval time.Duration, catalog search.Catalog) error {
 	a.Server.Handle(func(opts ...connect.HandlerOption) (string, http.Handler) {
 		return searchv1connect.NewSearchServiceHandler(&search.Handler{DB: a.DB}, opts...)
 	})
+	words := &search.WordHandler{DB: a.DB}
+	a.Server.Handle(func(opts ...connect.HandlerOption) (string, http.Handler) {
+		return searchv1connect.NewWordServiceHandler(words, opts...)
+	})
+	a.Go(func(ctx context.Context) error { return words.Run(ctx, synonymInterval, a.Log) })
 	sub := event.NewSubscriber(a.Name, a.DB, a.JS, a.Log)
 	search.Subscribe(sub)
 	a.Go(sub.Run)

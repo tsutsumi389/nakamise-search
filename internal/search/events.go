@@ -190,6 +190,7 @@ func index(ctx context.Context, q *store.Queries, productIDs ...string) error {
 		full := d.full()
 		if err := q.SetText(ctx, store.SetTextParams{
 			ID: id, NameText: normalize(p.Name), FullText: full, Tokens: append(gramsOf(full), d.nameTokens()...), TextVersion: textVersion,
+			GiftServices: giftServices(p.OptionNames),
 		}); err != nil {
 			return err
 		}

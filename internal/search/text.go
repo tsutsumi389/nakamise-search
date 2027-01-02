@@ -11,7 +11,7 @@ import (
 const (
 	maxTerms = 8
 	// textVersion は、文と tokens の作り方の番号。作り方を変えたら増やす。古い番号の商品は、起動した後に作り直す。
-	textVersion = 2
+	textVersion = 3
 )
 
 // fold は、全角と半角、大文字と小文字の違いをなくす。

@@ -17,7 +17,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 
 ## コードの場所
 
-- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`romaji.go`、`synonyms.txt`）、言葉の区切り方と打ち間違いの直し方（`words.go`）、見つからないときの代わり（`suggest.go`）、入力の途中の候補（`complete.go`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
+- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`romaji.go`、`synonyms.txt`）、言葉の区切り方と打ち間違いの直し方（`words.go`）、見つからないときの代わり（`suggest.go`）、入力の途中の候補（`complete.go`）、名入れとのしの見分け方（`gifts.go`）、探された言葉の記録と一覧（`searched.go`）、運営が足す言い換え（`synonyms.go`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
 - `internal/store`: sqlc が作るDBの読み書き。
 - `cmd/server/main.go`: 組み立て。
 
@@ -32,7 +32,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 - `SearchProducts` と `CountMatches` の言葉の条件は、必ず揃えます。
 - `products` の `tokens` は大きいので、問い合わせでは索引だけで使い、見つかった商品の `tokens` を1件ずつ読む条件や並べ方を書きません。商品が増えると何倍も遅くなります。
 - 在庫か種類を変える処理では、`LockSku` で占有し、最後に `RefreshInStock` で `products.in_stock` に写します。
-- 揃え方、読みの印、辞書の版を変えたら、`text.go` の `textVersion` を増やします。保存している文は、起動した後に作り直されます。`synonyms.txt` は探すときだけ使うので、増やさなくて構いません。
+- 揃え方、読みの印、辞書の版、名入れとのしの見分け方を変えたら、`text.go` の `textVersion` を増やします。保存している文は、起動した後に作り直されます。`synonyms.txt` は探すときだけ使うので、増やさなくて構いません。
 
 ## 他のリポジトリと合わせる変更
 
