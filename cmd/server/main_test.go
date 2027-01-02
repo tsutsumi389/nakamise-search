@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/http"
@@ -768,4 +769,97 @@ func TestSearchedWordsAndSynonyms(t *testing.T) {
 	seller := searchv1connect.NewSearchServiceClient(http.DefaultClient, e.url, testkit.As(authn.Principal{Subject: "x", Kind: authn.KindSeller}))
 	_, err = seller.RecordSearch(ctx, connect.NewRequest(&searchv1.RecordSearchRequest{Query: "皿"}))
 	code("お客さま以外の記録", err, connect.CodePermissionDenied)
+}
+
+func TestSitemap(t *testing.T) {
+	e := start(t)
+	ctx := t.Context()
+	h := &search.Handler{DB: e.app.DB, SitemapSize: 2}
+	sitemap := func() *searchv1.GetSitemapResponse {
+		t.Helper()
+		r, err := h.GetSitemap(ctx, connect.NewRequest(&searchv1.GetSitemapRequest{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.Msg
+	}
+	if r := sitemap(); len(r.GetShopIds())+len(r.GetProductPageTokens())+len(r.GetCategoryIds()) != 0 {
+		t.Fatalf("商品がないとき: %v", r)
+	}
+	// 店舗 a には湯のみが3つと下書き、b には休止中の店舗の菓子がある。c には商品がない。
+	var cupIDs []string
+	var first *catalogv1.ProductChanged
+	for _, name := range []string{"一", "二", "三"} {
+		p := product(name, cups, 1, 1000, same)
+		cupIDs = append(cupIDs, p.GetProductId())
+		first = cmp.Or(first, p)
+		e.publish("a", p)
+	}
+	e.publish("a", product("下書き", cups, 1, 1000, func(p *catalogv1.ProductChanged) { p.Status = catalogv1.ProductStatus_PRODUCT_STATUS_DRAFT }))
+	e.publish("b", product("菓子", sweets, 1, 1000, same))
+	e.publish("a", &sellerv1.ShopApproved{Revision: 1, Name: "うつわ堂"})
+	e.publish("b", &sellerv1.ShopApproved{Revision: 1, Name: "菓子司"})
+	e.publish("b", &sellerv1.ShopSuspended{Revision: 2})
+	e.publish("c", &sellerv1.ShopApproved{Revision: 1, Name: "開いたばかりの店"})
+	e.settle()
+	testkit.Eventually(t, "カテゴリの写し", func() bool { return len(sitemap().GetCategoryIds()) > 0 })
+
+	r := sitemap()
+	slices.Sort(cupIDs)
+	if !slices.Equal(r.GetShopIds(), []string{"a"}) || !slices.Equal(r.GetCategoryIds(), []string{tableware, cups}) || !slices.Equal(r.GetProductPageTokens(), []string{cupIDs[0], cupIDs[2]}) {
+		t.Fatalf("got %v", r)
+	}
+	list := func() map[string]*searchv1.SitemapProduct {
+		t.Helper()
+		res := map[string]*searchv1.SitemapProduct{}
+		for _, token := range sitemap().GetProductPageTokens() {
+			r, err := h.ListSitemapProducts(ctx, connect.NewRequest(&searchv1.ListSitemapProductsRequest{PageToken: token}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range r.Msg.GetProducts() {
+				if res[p.GetProductId()] != nil {
+					t.Fatalf("2回出た商品: %v", p)
+				}
+				res[p.GetProductId()] = p
+			}
+		}
+		return res
+	}
+	before := list()
+	p := before[first.GetProductId()]
+	if len(before) != 3 || p.GetImageUrl() != "https://img/1" || time.Since(p.GetUpdatedAt().AsTime()).Abs() > time.Minute {
+		t.Fatalf("got %v", before)
+	}
+
+	// 買えるかどうかが変わったときだけ、時刻が変わる。
+	updated := func() time.Time { t.Helper(); return list()[first.GetProductId()].GetUpdatedAt().AsTime() }
+	stock := func(revision, available int64) {
+		e.publish("a", &inventoryv1.StockChanged{SkuId: first.GetSkus()[0].GetId(), Available: available, Revision: revision})
+		e.settle()
+	}
+	stock(1, 5)
+	arrived := updated()
+	if !arrived.After(p.GetUpdatedAt().AsTime()) {
+		t.Fatal("入荷しても時刻が変わりません")
+	}
+	stock(2, 4)
+	if !updated().Equal(arrived) {
+		t.Fatal("残りの数だけで時刻が変わりました")
+	}
+	// 時刻を持つ前からある商品は、うその時刻を返さない。
+	if _, err := e.app.DB.Exec(ctx, `UPDATE products SET updated_at = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if got := list()[first.GetProductId()]; got.GetUpdatedAt() != nil {
+		t.Fatalf("got %v", got)
+	}
+
+	if _, err := e.c.GetSitemap(ctx, connect.NewRequest(&searchv1.GetSitemapRequest{})); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.c.ListSitemapProducts(ctx, connect.NewRequest(&searchv1.ListSitemapProductsRequest{}))
+	if connect.CodeOf(err) != connect.CodeInvalidArgument {
+		t.Fatalf("空の page_token: %v", err)
+	}
 }

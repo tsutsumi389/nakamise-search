@@ -51,7 +51,11 @@ var searchTx = pgx.TxOptions{BeginQuery: "BEGIN READ ONLY; SET LOCAL plan_cache_
 var wordTx = pgx.TxOptions{BeginQuery: searchTx.BeginQuery + "; SET LOCAL enable_seqscan = off"}
 
 // Handler は SearchService の実装。
-type Handler struct{ DB *pgxpool.Pool }
+type Handler struct {
+	DB *pgxpool.Pool
+	// SitemapSize は、サイトマップの1つに載せる商品の数。0 なら既定の数。テストで小さくする。
+	SitemapSize int
+}
 
 func (h *Handler) SearchProducts(ctx context.Context, req *connect.Request[searchv1.SearchProductsRequest]) (*connect.Response[searchv1.SearchProductsResponse], error) {
 	m := req.Msg

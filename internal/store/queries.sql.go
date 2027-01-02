@@ -79,7 +79,7 @@ WITH other_hits AS MATERIALIZED (
 )
 SELECT count(*) FROM (
     SELECT FROM (
-        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock, c.gift_services FROM products c
+        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock, c.gift_services, c.updated_at FROM products c
         WHERE c.published AND c.min_price_yen > 0 AND ($2::text = '' OR c.shop_id = $2)
             AND ($3::text = '' OR c.tokens @@ $3::text::tsquery)
         OFFSET 0
@@ -754,6 +754,69 @@ func (q *Queries) ListShopProducts(ctx context.Context, shopID string) ([]string
 	return items, nil
 }
 
+const listSitemapProducts = `-- name: ListSitemapProducts :many
+SELECT p.id, p.image_url, p.updated_at FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active
+WHERE p.published AND p.min_price_yen > 0 AND p.id >= $1 ORDER BY p.id LIMIT $2
+`
+
+type ListSitemapProductsParams struct {
+	FirstID string
+	MaxRows int32
+}
+
+type ListSitemapProductsRow struct {
+	ID        string
+	ImageUrl  string
+	UpdatedAt pgtype.Timestamptz
+}
+
+func (q *Queries) ListSitemapProducts(ctx context.Context, arg ListSitemapProductsParams) ([]ListSitemapProductsRow, error) {
+	rows, err := q.db.Query(ctx, listSitemapProducts, arg.FirstID, arg.MaxRows)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListSitemapProductsRow
+	for rows.Next() {
+		var i ListSitemapProductsRow
+		if err := rows.Scan(&i.ID, &i.ImageUrl, &i.UpdatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSitemapStarts = `-- name: ListSitemapStarts :many
+SELECT t.id FROM (
+    SELECT p.id, row_number() OVER (ORDER BY p.id) AS place FROM products p JOIN shops s ON s.shop_id = p.shop_id AND s.active WHERE p.published AND p.min_price_yen > 0
+) AS t WHERE (t.place - 1) % $1::bigint = 0 ORDER BY t.id
+`
+
+// サイトマップに載せる商品を page_size 件ずつに分けたときの、それぞれの先頭の商品。
+func (q *Queries) ListSitemapStarts(ctx context.Context, pageSize int64) ([]string, error) {
+	rows, err := q.db.Query(ctx, listSitemapStarts, pageSize)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSkuNames = `-- name: ListSkuNames :many
 SELECT name::text FROM skus WHERE product_id = $1 AND active AND name <> '' ORDER BY id
 `
@@ -939,14 +1002,19 @@ func (q *Queries) LockSynonyms(ctx context.Context) error {
 }
 
 const refreshInStock = `-- name: RefreshInStock :exec
-UPDATE products p SET in_stock = t.in_stock
-FROM (SELECT EXISTS (SELECT FROM skus k JOIN stocks s ON s.sku_id = k.id WHERE k.product_id = $1 AND k.active AND s.available > 0) AS in_stock) AS t
-WHERE p.id = $1 AND p.in_stock <> t.in_stock
+UPDATE products p SET in_stock = t.in_stock, updated_at = greatest(p.updated_at, $1::timestamptz)
+FROM (SELECT EXISTS (SELECT FROM skus k JOIN stocks s ON s.sku_id = k.id WHERE k.product_id = $2 AND k.active AND s.available > 0) AS in_stock) AS t
+WHERE p.id = $2 AND p.in_stock <> t.in_stock
 `
 
+type RefreshInStockParams struct {
+	ChangedAt time.Time
+	ID        string
+}
+
 // 買えるSKUが1つでもあるかを、商品に写す。先に LockProduct で占有しておく。
-func (q *Queries) RefreshInStock(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, refreshInStock, id)
+func (q *Queries) RefreshInStock(ctx context.Context, arg RefreshInStockParams) error {
+	_, err := q.db.Exec(ctx, refreshInStock, arg.ChangedAt, arg.ID)
 	return err
 }
 
@@ -964,11 +1032,11 @@ func (q *Queries) RefreshPopularity(ctx context.Context, since time.Time) error 
 }
 
 const saveProduct = `-- name: SaveProduct :execrows
-INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen, option_names)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[])
+INSERT INTO products (id, shop_id, revision, published, name, description, category_id, image_url, min_price_yen, max_price_yen, option_names, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[], $12::timestamptz)
 ON CONFLICT (id) DO UPDATE SET revision = excluded.revision, published = excluded.published, name = excluded.name, description = excluded.description,
     category_id = excluded.category_id, image_url = excluded.image_url, min_price_yen = excluded.min_price_yen, max_price_yen = excluded.max_price_yen,
-    option_names = excluded.option_names
+    option_names = excluded.option_names, updated_at = greatest(products.updated_at, excluded.updated_at)
 WHERE products.revision < excluded.revision
 `
 
@@ -984,6 +1052,7 @@ type SaveProductParams struct {
 	MinPriceYen int64
 	MaxPriceYen int64
 	OptionNames []string
+	UpdatedAt   time.Time
 }
 
 func (q *Queries) SaveProduct(ctx context.Context, arg SaveProductParams) (int64, error) {
@@ -999,6 +1068,7 @@ func (q *Queries) SaveProduct(ctx context.Context, arg SaveProductParams) (int64
 		arg.MinPriceYen,
 		arg.MaxPriceYen,
 		arg.OptionNames,
+		arg.UpdatedAt,
 	)
 	if err != nil {
 		return 0, err
@@ -1071,7 +1141,7 @@ WITH liked AS (
             ELSE 0 END::float8 AS key2
     FROM (
         -- OFFSET 0 は、ほかの表とつなぐ都合で、索引の代わりに tokens を1件ずつ読む計画が選ばれるのを防ぐ。
-        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock, c.gift_services FROM products c
+        SELECT c.id, c.shop_id, c.revision, c.published, c.name, c.description, c.category_id, c.image_url, c.min_price_yen, c.max_price_yen, c.popularity, c.name_text, c.full_text, c.tokens, c.text_version, c.option_names, c.in_stock, c.gift_services, c.updated_at FROM products c
         WHERE c.published AND c.min_price_yen > 0
             AND ($6::text = '' OR c.tokens @@ $6::text::tsquery)
             AND ($7::text = '' OR c.shop_id = $7)

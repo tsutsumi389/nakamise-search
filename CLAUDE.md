@@ -17,7 +17,7 @@ go test -race -run TestSearch ./cmd/server  # 1つだけ試す
 
 ## コードの場所
 
-- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`romaji.go`、`synonyms.txt`）、言葉の区切り方と打ち間違いの直し方（`words.go`）、見つからないときの代わり（`suggest.go`）、入力の途中の候補（`complete.go`）、名入れとのしの見分け方（`gifts.go`）、探された言葉の記録と一覧（`searched.go`）、運営が足す言い換え（`synonyms.go`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
+- `internal/search`: 検索のAPI（`rpc.go`）、イベントの受信と索引作り（`events.go`）、表記の揃え方と索引の印（`text.go`）、読みと言い換え（`reading.go`、`romaji.go`、`synonyms.txt`）、言葉の区切り方と打ち間違いの直し方（`words.go`）、見つからないときの代わり（`suggest.go`）、入力の途中の候補（`complete.go`）、名入れとのしの見分け方（`gifts.go`）、探された言葉の記録と一覧（`searched.go`）、運営が足す言い換え（`synonyms.go`）、サイトマップのもと（`sitemap.go`）、カテゴリ、人気、古い文の更新（`refresh.go`）。
 - `internal/store`: sqlc が作るDBの読み書き。
 - `cmd/server/main.go`: 組み立て。
 

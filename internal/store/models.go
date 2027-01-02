@@ -35,6 +35,7 @@ type Product struct {
 	OptionNames  []string
 	InStock      bool
 	GiftServices []string
+	UpdatedAt    pgtype.Timestamptz
 }
 
 type Purchase struct {
